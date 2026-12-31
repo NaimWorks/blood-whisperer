@@ -14,9 +14,16 @@ pub extern service Native {
         mut out_tokens: [i32],
     ) -> i32 = "bw_shim_cohere_transcribe";
 
+    // Background worker while recording: transcribes finished chunks early and keeps the GPU clocked up
+    fn ahead_start(keep_awake: i32) -> i32 = "bw_ahead_start";
+    fn ahead_submit(handle: u64, pcm: [f32], prompt: [i32], eos_id: i32, max_new_tokens: i32) -> i32 = "bw_ahead_submit";
+    fn ahead_take(mut out_tokens: [i32], mut n_tokens: i32) -> i32 = "bw_ahead_take";
+    fn ahead_stop() = "bw_ahead_stop";
+
     // 2. Zero-/tmp PipeWire non-blocking 16 kHz mono f32 recorder
     fn rec_start() -> i32 = "bw_rec_start";
     fn rec_poll() -> f32 = "bw_rec_poll";
+    fn rec_count() -> i64 = "bw_rec_count";
     fn rec_stop() -> i64 = "bw_rec_stop";
     fn rec_copy(start: u64, mut dst: [f32]) -> i64 = "bw_rec_copy";
     fn rec_clear() = "bw_rec_clear";

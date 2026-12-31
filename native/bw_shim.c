@@ -15,6 +15,7 @@
 #endif
 #include <math.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -40,6 +41,10 @@ static fn_cohere_load g_cohere_load = NULL;
 static fn_cohere_load_ex g_cohere_load_ex = NULL;
 static fn_cohere_free g_cohere_free = NULL;
 static fn_cohere_transcribe g_cohere_transcribe = NULL;
+typedef int   (*fn_cohere_keep_awake)(int);
+static fn_cohere_keep_awake g_cohere_keep_awake = NULL; // optional: older plugins lack it
+// The engine has one scratch buffer, so only one transcription may run at a time.
+static pthread_mutex_t g_engine_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static int ensure_cohere_lib(const char *explicit_lib_path) {
     if (g_cohere_dl) return 0;
@@ -76,6 +81,7 @@ static int ensure_cohere_lib(const char *explicit_lib_path) {
     g_cohere_load_ex = (fn_cohere_load_ex)dlsym(g_cohere_dl, "bw_cohere_load_ex");
     g_cohere_free = (fn_cohere_free)dlsym(g_cohere_dl, "bw_cohere_free");
     g_cohere_transcribe = (fn_cohere_transcribe)dlsym(g_cohere_dl, "bw_cohere_transcribe_chunk");
+    g_cohere_keep_awake = (fn_cohere_keep_awake)dlsym(g_cohere_dl, "bw_cohere_keep_awake");
     if (!g_cohere_load || !g_cohere_free || !g_cohere_transcribe) {
         fprintf(stderr, "[blood-whisperer] missing symbols in libcohere_cuda.so\n");
         dlclose(g_cohere_dl);
@@ -108,13 +114,135 @@ int32_t bw_shim_cohere_transcribe(
     int32_t *out_tokens, size_t out_cap
 ) {
     if (!handle || !g_cohere_transcribe) return -1;
-    return (int32_t)g_cohere_transcribe(
+    pthread_mutex_lock(&g_engine_mu);
+    int n = g_cohere_transcribe(
         (void *)(uintptr_t)handle,
         pcm, (int)pcm_len,
         prompt, (int)prompt_len,
         eos_id, max_new_tokens,
         out_tokens, (int)out_cap
     );
+    pthread_mutex_unlock(&g_engine_mu);
+    return (int32_t)n;
+}
+
+// Background worker that runs only while recording. It transcribes finished chunks of a long recording
+// and, in between, keeps the GPU clocked up, so little is left to do once the user stops talking.
+
+enum { AHEAD_EMPTY = 0, AHEAD_QUEUED, AHEAD_DONE };
+
+static struct {
+    pthread_t thread;
+    int running;     // main thread only
+    int quit;
+    int keep_awake;
+    int state;
+    uint64_t handle;
+    float *pcm;
+    size_t pcm_len;
+    int32_t prompt[32];
+    size_t prompt_len;
+    int32_t eos_id, max_new_tokens;
+    int32_t tokens[1024];
+    int32_t n_tokens;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+} g_ahead = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
+
+static void *ahead_main(void *arg) {
+    (void)arg;
+    int first = 1;
+    pthread_mutex_lock(&g_ahead.mu);
+    for (;;) {
+        if (g_ahead.state == AHEAD_QUEUED) {
+            pthread_mutex_unlock(&g_ahead.mu);
+            int32_t n = bw_shim_cohere_transcribe(g_ahead.handle, g_ahead.pcm, g_ahead.pcm_len,
+                g_ahead.prompt, g_ahead.prompt_len, g_ahead.eos_id, g_ahead.max_new_tokens, g_ahead.tokens, 1024);
+            pthread_mutex_lock(&g_ahead.mu);
+            free(g_ahead.pcm);
+            g_ahead.pcm = NULL;
+            g_ahead.n_tokens = n;
+            g_ahead.state = AHEAD_DONE;
+            continue;
+        }
+        if (g_ahead.quit) break;
+        int held = 0;
+        if (g_ahead.keep_awake && g_cohere_keep_awake) {
+            pthread_mutex_unlock(&g_ahead.mu);
+            held = g_cohere_keep_awake(first);
+            first = 0;
+            pthread_mutex_lock(&g_ahead.mu);
+            if (held < 0) g_ahead.keep_awake = 0;
+        }
+        if (held <= 0 && !g_ahead.quit && g_ahead.state != AHEAD_QUEUED) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 100 * 1000000L;
+            if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+            pthread_cond_timedwait(&g_ahead.cv, &g_ahead.mu, &ts);
+        }
+    }
+    pthread_mutex_unlock(&g_ahead.mu);
+    return NULL;
+}
+
+int32_t bw_ahead_start(int32_t keep_awake) {
+    if (g_ahead.running) return 0;
+    g_ahead.quit = 0;
+    g_ahead.state = AHEAD_EMPTY;
+    g_ahead.keep_awake = keep_awake;
+    if (pthread_create(&g_ahead.thread, NULL, ahead_main, NULL) != 0) return -1;
+    g_ahead.running = 1;
+    return 0;
+}
+
+// Queues one chunk (copied). Returns 0, or -1 if the previous one has not been taken yet.
+int32_t bw_ahead_submit(uint64_t handle, const float *pcm, size_t pcm_len, const int32_t *prompt, size_t prompt_len,
+                        int32_t eos_id, int32_t max_new_tokens) {
+    if (!g_ahead.running || pcm_len == 0 || prompt_len > 32) return -1;
+    pthread_mutex_lock(&g_ahead.mu);
+    int32_t rc = -1;
+    if (g_ahead.state == AHEAD_EMPTY && (g_ahead.pcm = (float *)malloc(pcm_len * sizeof(float)))) {
+        memcpy(g_ahead.pcm, pcm, pcm_len * sizeof(float));
+        memcpy(g_ahead.prompt, prompt, prompt_len * sizeof(int32_t));
+        g_ahead.handle = handle;
+        g_ahead.pcm_len = pcm_len;
+        g_ahead.prompt_len = prompt_len;
+        g_ahead.eos_id = eos_id;
+        g_ahead.max_new_tokens = max_new_tokens;
+        g_ahead.state = AHEAD_QUEUED;
+        pthread_cond_signal(&g_ahead.cv);
+        rc = 0;
+    }
+    pthread_mutex_unlock(&g_ahead.mu);
+    return rc;
+}
+
+// Takes a finished chunk. Returns 1 and sets `n_tokens` (< 0 if inference failed), or 0 if none is ready.
+int32_t bw_ahead_take(int32_t *out_tokens, size_t out_cap, int32_t *n_tokens) {
+    int32_t rc = 0;
+    pthread_mutex_lock(&g_ahead.mu);
+    if (g_ahead.state == AHEAD_DONE) {
+        int32_t n = g_ahead.n_tokens;
+        if (n > (int32_t)out_cap) n = (int32_t)out_cap;
+        if (n > 0) memcpy(out_tokens, g_ahead.tokens, (size_t)n * sizeof(int32_t));
+        *n_tokens = n;
+        g_ahead.state = AHEAD_EMPTY;
+        rc = 1;
+    }
+    pthread_mutex_unlock(&g_ahead.mu);
+    return rc;
+}
+
+// Stops the worker, first finishing a queued chunk so bw_ahead_take can still collect it.
+void bw_ahead_stop(void) {
+    if (!g_ahead.running) return;
+    pthread_mutex_lock(&g_ahead.mu);
+    g_ahead.quit = 1;
+    pthread_cond_signal(&g_ahead.cv);
+    pthread_mutex_unlock(&g_ahead.mu);
+    pthread_join(g_ahead.thread, NULL);
+    g_ahead.running = 0;
 }
 
 // ---------------- 2. PipeWire Non-Blocking Audio Capture (Zero /tmp files!) ----------------
@@ -316,6 +444,8 @@ int64_t bw_rec_stop(void) {
     }
     return (int64_t)g_rec.count;
 }
+
+int64_t bw_rec_count(void) { return (int64_t)g_rec.count; }
 
 // Copies recorded samples [start..start+len) into caller buffer and returns copied count.
 int64_t bw_rec_copy(size_t start, float *dst, size_t max_len) {

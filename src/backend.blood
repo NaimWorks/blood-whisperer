@@ -124,6 +124,18 @@ pub fn LoadedBackend.transcribe(b: LoadedBackend, pcm: [f32], opts: TranscribeOp
     }
 }
 
+pub fn LoadedBackend.ahead_submit(b: LoadedBackend, pcm: [f32], opts: TranscribeOptions) -> bool needs { Native } {
+    match b {
+        .Cohere(eng) => eng.ahead_submit(pcm, opts),
+    }
+}
+
+pub fn LoadedBackend.ahead_take(b: LoadedBackend) -> Option<Result<str, str>> needs { Native } {
+    match b {
+        .Cohere(eng) => eng.ahead_take(),
+    }
+}
+
 pub fn LoadedBackend.unload(b: LoadedBackend) needs { Native } {
     match b {
         .Cohere(eng) => eng.unload(),

@@ -26,6 +26,50 @@ priv fn copy_recorded_pcm(total_samples: i64) -> Vec<f32> needs { Native } {
     pcm
 }
 
+/// Text already transcribed from the start of the current recording, up to sample `upto`.
+priv struct Ahead {
+    texts: Vec<str>,
+    upto: u64,
+    pending: u64,
+    failed: bool,
+}
+
+priv fn Ahead.reset(mut a: Ahead) {
+    a.texts = []
+    a.upto = 0u64
+    a.pending = 0u64
+    a.failed = false
+}
+
+priv fn Ahead.collect(mut a: Ahead, backend: LoadedBackend) needs { Native } {
+    if backend.ahead_take() is .Some(res) {
+        match res {
+            .Ok(t) => {
+                if !t.is_empty() { a.texts.push(t) }
+                a.upto = a.pending
+            }
+            .Err(_) => { a.failed = true }
+        }
+        a.pending = 0u64
+    }
+}
+
+/// Hands each finished chunk of a long recording to the background worker.
+priv fn Ahead.advance(mut a: Ahead, backend: LoadedBackend, opts: TranscribeOptions) needs { Native } {
+    if a.failed { return }
+    a.collect(backend)
+    if a.failed || a.pending != 0u64 { return }
+    if Native.rec_count().to_u64() - a.upto <= AHEAD_MIN_SAMPLES { return }
+    let pcm = Vec.filled<f32>(AHEAD_MIN_SAMPLES + 1u64, 0.0f32)
+    let _ = Native.rec_copy(a.upto, mut pcm.items.slice_mut(0u64, AHEAD_MIN_SAMPLES + 1u64))
+    let cut = next_finished_chunk(pcm.view_of())
+    if backend.ahead_submit(pcm.view_of()[0u64..cut], opts) { a.pending = a.upto + cut } else { a.failed = true }
+}
+
+priv fn transcribe_options(cfg: Config) -> TranscribeOptions {
+    TranscribeOptions { language: cfg.language.clone(), mode: cfg.cohere_transcribe_mode.clone() }
+}
+
 priv fn begin_recording(cfg: Config, xdg_runtime: str) -> bool needs { std.sys.Fs, Native } {
     if cfg.mute_equibop {
         equibop_push_to_mute(xdg_runtime, true)
@@ -35,6 +79,7 @@ priv fn begin_recording(cfg: Config, xdg_runtime: str) -> bool needs { std.sys.F
         if cfg.mute_equibop { equibop_push_to_mute(xdg_runtime, false) }
         return false
     }
+    let _ = Native.ahead_start(if cfg.keep_gpu_awake { 1 } else { 0 })
     write_rec_status(xdg_runtime, true)
     play_chime_or_default(cfg.start_sound_path, "low-bong-start.wav")
     if cfg.mic_osd_style != "none" {
@@ -43,7 +88,7 @@ priv fn begin_recording(cfg: Config, xdg_runtime: str) -> bool needs { std.sys.F
     true
 }
 
-priv fn finish_and_inject(backend: LoadedBackend, cfg: Config, xdg_runtime: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+priv fn finish_and_inject(backend: LoadedBackend, mut ahead: Ahead, cfg: Config, xdg_runtime: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
     let n_samples = Native.rec_stop()
     write_rec_status(xdg_runtime, false)
     play_chime_or_default(cfg.stop_sound_path, "low-bong-stop.wav")
@@ -56,6 +101,7 @@ priv fn finish_and_inject(backend: LoadedBackend, cfg: Config, xdg_runtime: str)
 
     let speech = analyze_speech(pcm.view_of(), cfg.min_audio_ms, cfg.silence_rms_threshold, cfg.min_speech_ms)
     if !speech.has_speech {
+        Native.ahead_stop()
         let secs = pcm.len().to_f64() / 16000.0
         std.sys.Stdio.eprintln("[blood-whisperer] skipped silent/short clip (${secs}s, active=${speech.active_ms}ms, peak_rms=${speech.peak_rms})")
         if cfg.mic_osd_style != "none" { Native.osd_hide() }
@@ -63,11 +109,22 @@ priv fn finish_and_inject(backend: LoadedBackend, cfg: Config, xdg_runtime: str)
         return Result.Ok("")
     }
 
-    let opts = TranscribeOptions {
-        language: cfg.language.clone(),
-        mode: cfg.cohere_transcribe_mode.clone(),
+    let t_asr = Native.now_ms()
+    Native.ahead_stop()
+    ahead.collect(backend)
+    if ahead.failed { ahead.reset() }
+    let done = ahead.upto
+    let res: Result<TranscribeResult, str> = match backend.transcribe(pcm.view_of()[done..pcm.len()], transcribe_options(cfg)) {
+        .Err(e) => Result.Err(e),
+        .Ok(tail) => {
+            if !tail.text.is_empty() { ahead.texts.push(tail.text) }
+            Result.Ok(TranscribeResult {
+                text: std.text.join(ahead.texts, " ").trim(),
+                chunks: tail.chunks,
+                inference_ms: (Native.now_ms() - t_asr).to_u64(),
+            })
+        }
     }
-    let res = backend.transcribe(pcm.view_of(), opts)
     if cfg.mute_equibop {
         equibop_push_to_mute(xdg_runtime, false)
     }
@@ -145,7 +202,9 @@ pub fn run_daemon(cfg: Config, home: str, xdg_runtime: str, hf_cache: str, hf_ho
     write_rec_status(xdg_runtime, false)
 
     let recording = false
+    let ahead = Ahead { texts: [], upto: 0u64, pending: 0u64, failed: false }
     let running = true
+    let trim_due = false
     let osd_outro_mode: i32 = 0
     let osd_outro_until_ms: i64 = 0i64
     let cmd_buf = Vec.filled<u8>(4096u64, 0u8)
@@ -158,6 +217,7 @@ pub fn run_daemon(cfg: Config, home: str, xdg_runtime: str, hf_cache: str, hf_ho
 
         if recording {
             let _ = Native.rec_poll()
+            ahead.advance(backend, transcribe_options(cfg))
             if cfg.mic_osd_style != "none" {
                 Native.osd_update_live(1)
             }
@@ -171,7 +231,15 @@ pub fn run_daemon(cfg: Config, home: str, xdg_runtime: str, hf_cache: str, hf_ho
             }
         }
 
-        if n <= 0 { continue }
+        if n <= 0 {
+            // Give transcription buffers back to the OS once the user is idle again
+            if trim_due && !recording && osd_outro_mode == 0 {
+                Native.malloc_trim()
+                trim_due = false
+            }
+            continue
+        }
+        trim_due = true
         let raw_vec: Vec<u8> = Vec.with_capacity<u8>(n.to_u64())
         for i in 0u64..n.to_u64() { raw_vec.push(cmd_buf[i]) }
         let raw_cmd = try { std.text.from_utf8(raw_vec)?.trim() } catch { _ => "" }
@@ -179,11 +247,12 @@ pub fn run_daemon(cfg: Config, home: str, xdg_runtime: str, hf_cache: str, hf_ho
         if raw_cmd == "toggle" {
             if !recording {
                 osd_outro_mode = 0
+                ahead.reset()
                 recording = begin_recording(cfg, xdg_runtime)
                 reply_str(client_fd, if recording { "recording\n" } else { "error: failed to start recording\n" })
             } else {
                 recording = false
-                match finish_and_inject(backend, cfg, xdg_runtime) {
+                match finish_and_inject(backend, mut ahead, cfg, xdg_runtime) {
                     .Ok(txt) => {
                         if cfg.mic_osd_style != "none" {
                             if !txt.is_empty() {
@@ -211,13 +280,14 @@ pub fn run_daemon(cfg: Config, home: str, xdg_runtime: str, hf_cache: str, hf_ho
         } else if raw_cmd == "start" {
             if !recording {
                 osd_outro_mode = 0
+                ahead.reset()
                 recording = begin_recording(cfg, xdg_runtime)
             }
             reply_str(client_fd, if recording { "recording\n" } else { "error: failed to start recording\n" })
         } else if raw_cmd == "stop" {
             if recording {
                 recording = false
-                match finish_and_inject(backend, cfg, xdg_runtime) {
+                match finish_and_inject(backend, mut ahead, cfg, xdg_runtime) {
                     .Ok(txt) => {
                         if cfg.mic_osd_style != "none" {
                             if !txt.is_empty() {
@@ -287,6 +357,7 @@ pub fn run_daemon(cfg: Config, home: str, xdg_runtime: str, hf_cache: str, hf_ho
     }
 
     if recording {
+        Native.ahead_stop()
         let _ = Native.rec_stop()
         Native.rec_clear()
     }

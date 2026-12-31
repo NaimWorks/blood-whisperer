@@ -6,20 +6,24 @@ Blood Whisperer keeps your speech model hot in VRAM (**0 ms reload wait**) witho
 
 ## Benchmarks
 
-Measured on an **RTX 3060 Ti** (Cohere Transcribe 2.0 Nano, Arch Linux / Hyprland) against `hyprwhspr` `1.63.1` (PyTorch BF16 + GTK4 `mic-osd`):
+![Blood Whisperer vs. hyprwhspr: 2x to 6.5x faster at every length tested from 3 seconds to 2 minutes, 10x less RAM (1,048 MB to 105 MB), 3.1x less VRAM (1,901 MiB to 612 MiB), and a 2 MB install instead of 6.2 GB.](assets/benchmarks.png)
 
-| Metric | `hyprwhspr` (PyTorch + GTK) | Blood Whisperer (BF16) | Blood Whisperer (`W8A16` INT8) | Savings |
-|---|---|---|---|---|
-| **CPU Real RAM** | 1,048 MB *(1,849 MB uncomp.)* | 105.9 MB | **101.4 MB** *(84 MB is NVIDIA driver)* | **-90%** |
-| **GPU VRAM (hot)** | 1,901 MiB | 978 MiB | **576 MiB** | **-70%** |
-| **Runtime Disk** | 6,200 MB *(Python venv)* | 1.9 MB | **~2.0 MB** *(bin + `.so`)* | **>3,000×** |
-| **Processes / Idle CPU** | 2 procs / ~0.3% | 1 proc / 0.00% | **1 proc / 0.00%** | — |
-| **5s Audio Inference** | ~727 ms | 71.4 ms | **59.1 ms** | **12.3× faster** |
-| **14s Audio Inference** | ~500 ms | 182.9 ms | **170.9 ms** | **~3× faster** |
+<details>
+<summary>How this was measured</summary>
+
+- RTX 3060 Ti, Arch Linux, Cohere Transcribe 2.0 Nano. Blood Whisperer in its default `int8` mode against `hyprwhspr` 1.63.1 (PyTorch, BF16).
+- Recorded speech, with nothing else running and the GPU idle for 8 seconds before each clip. Times are medians of 4 to 6 runs per length, except 1 to 2 runs at 1 and 2 minutes (4 and 2 for `hyprwhspr`).
+- Blood Whisperer was timed through the full app, with clips played into it in real time. `hyprwhspr` was timed through its own backend code. Neither includes pasting.
+- `hyprwhspr` memory was measured in normal use after about a day, counting compressed swap at its compressed size. It is lower right after a restart.
+- About 84 MB of Blood Whisperer's RAM is the NVIDIA driver. Idle CPU is about 0.3% for both.
+- Transcribing an existing audio file longer than 30 seconds does not get the live dictation speedup.
+
+</details>
 
 ## What's Included
 
 - **Instant CUDA inference** — Zero-cuBLAS Ampere BF16 WMMA Tensor Core engine for **Cohere Transcribe 2.0** (`2.0-nano` and `2.0` full) with on-the-fly per-row `W8A16` INT8 quantization and automatic >30s energy-valley chunking.
+- **Ready when you stop talking** — Holds the GPU at full clocks while you record, and transcribes finished parts of long recordings before you stop.
 - **Zero-VRAM pill visualizer** — Native Wayland `wlr-layer-shell` SHM monochrome pill (13 bars, AutoGain, processing wave, checkmark morph; disables cleanly on compositors without `wlr-layer-shell` such as GNOME).
 - **Zero-`/tmp` audio capture** — Streams 16 kHz mono PCM from `pw-record --raw` (PipeWire ≥ 1.4) with automatic `parec --raw` fallback for older PipeWire and PulseAudio (5-minute cap per recording).
 - **Silence & hallucination protection** — 20 ms frame RMS gate filters accidental taps and keyboard clicks before waking the GPU, plus `<|nospeech|>` and configurable `hallucination_markers`.
@@ -97,7 +101,7 @@ blood-whisperer quit                 # Shut down running daemon
 Read from `~/.config/blood-whisperer/config.json` (with automatic fallback to `~/.config/hyprwhspr/config.json`). See [contrib/config.example.json](contrib/config.example.json) for a full template.
 
 <details>
-<summary>All 21 configuration options</summary>
+<summary>All 22 configuration options</summary>
 
 | Key | Default | Description |
 |---|---|---|
@@ -105,13 +109,14 @@ Read from `~/.config/blood-whisperer/config.json` (with automatic fallback to `~
 | `cohere_transcribe_model` | `"2.0-nano"` | `"2.0-nano"`, `"2.0"`, `"Org/Repo"`, or a local model directory path |
 | `model` | `""` | Generic model override (takes precedence for matching backends) |
 | `cohere_transcribe_mode` | `"clean"` | `"clean"` or `"verbatim"` |
-| `quant` | `"int8"` | `"int8"` (on-the-fly `W8A16`, ~576 MiB VRAM) or `"bf16"` (~978 MiB VRAM) |
+| `quant` | `"int8"` | `"int8"` (on-the-fly `W8A16`, ~576–612 MiB VRAM) or `"bf16"` (~978 MiB VRAM) |
 | `language` | `"en"` | ISO code (`"en"`, `"es"`, `"fr"`, `"de"`, `"ja"`, …) or `"auto"` |
 | `mic_osd_style` | `"pill"` | `"pill"` or `"none"` |
 | `inject_method` | `"auto"` | `"auto"` (paste → `wtype` → `ydotool` → `wl-copy`), `"paste"`, `"wtype"`, `"ydotool"`, or `"clipboard"` |
 | `restore_clipboard` | `true` | Restores prior text clipboard (up to 256 KB) 150 ms after pasting |
 | `mute_equibop` | `false` | Optional Equibop push-to-mute via `$XDG_RUNTIME_DIR/equibop.sock` |
 | `log_transcripts` | `false` | Keeps dictated text out of stderr / systemd journal when `false` |
+| `keep_gpu_awake` | `true` | Holds the GPU at full clocks while you record (about 40 W extra on an RTX 3060 Ti) so transcription starts instantly; does nothing if the GPU is already busy |
 | `min_audio_ms` | `350` | Minimum clip length before running inference |
 | `silence_rms_threshold` | `0.006` | Per-20ms-frame RMS gate |
 | `min_speech_ms` | `80` | Minimum active audio above gate (filters isolated keyboard clicks) |

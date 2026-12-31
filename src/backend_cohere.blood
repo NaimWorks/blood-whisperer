@@ -287,10 +287,54 @@ pub fn CohereEngine.transcribe(eng: CohereEngine, pcm: [f32], opts: TranscribeOp
     })
 }
 
+/// First sample past the next finished chunk of a recording still in progress, or 0 if none is ready.
+/// Cuts exactly where `split_audio_chunks` will, so early and late transcription see the same chunks.
+pub fn next_finished_chunk(pcm: [f32]) -> u64 {
+    if pcm.len() <= AHEAD_MIN_SAMPLES { return 0u64 }
+    split_audio_chunks(pcm)[0u64].1
+}
+
+/// More than one maximum-length (35 s) chunk: from here on the first cut can no longer move.
+pub const AHEAD_MIN_SAMPLES: u64 = 560000u64
+
+pub fn CohereEngine.ahead_submit(eng: CohereEngine, pcm: [f32], opts: TranscribeOptions) -> bool needs { Native } {
+    let prompt = build_cohere_prompt(eng, opts.language, opts.mode)
+    Native.ahead_submit(eng.handle, pcm, prompt.view_of(), eng.eos_id, 512) == 0
+}
+
+/// Text of a chunk finished by the background worker, `.None` if there is none yet.
+pub fn CohereEngine.ahead_take(eng: CohereEngine) -> Option<Result<str, str>> needs { Native } {
+    let out_buf: Vec<i32> = Vec.filled<i32>(1024u64, 0)
+    let n_tok: i32 = 0
+    if Native.ahead_take(mut out_buf.items.slice_mut(0u64, 1024u64), mut n_tok) == 0 { return .None }
+    if n_tok < 0 { return .Some(Result.Err("early chunk failed (code=$n_tok)")) }
+    .Some(Result.Ok(decode_cohere_tokens(eng, out_buf.view_of(), n_tok.to_u64())))
+}
+
 pub fn CohereEngine.unload(eng: CohereEngine) needs { Native } {
     if eng.handle != 0u64 {
         Native.cohere_free(eng.handle)
     }
+}
+
+test "next_finished_chunk cuts a growing recording where split_audio_chunks does" {
+    let pcm = Vec.filled<f32>(16000u64 * 80u64, 0.1f32)
+    for q in 0u64..3200u64 {
+        pcm[16000u64 * 32u64 + q] = 0.0f32
+        pcm[16000u64 * 64u64 + q] = 0.0f32
+    }
+    let whole = split_audio_chunks(pcm.view_of())
+    assert next_finished_chunk(pcm.view_of()[0u64..AHEAD_MIN_SAMPLES]) == 0u64
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while pcm.len() - start > AHEAD_MIN_SAMPLES {
+        let cut = next_finished_chunk(pcm.view_of()[start..start + AHEAD_MIN_SAMPLES + 1u64])
+        assert whole[i] == (start, start + cut)
+        start = start + cut
+        i = i + 1u64
+    }
+    assert whole[i] == (start, pcm.len())
+    assert whole.len() == i + 1u64
 }
 
 test "split_audio_chunks keeps <=30s intact and splits long clips at quiet valley" {

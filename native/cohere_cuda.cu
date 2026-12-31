@@ -3,6 +3,7 @@
 // Uses custom Ampere WMMA BF16 Tensor Core GEMM + warp-reduced GEMV (eliminating ~450 MB cuBLAS/cuBLASLt RAM!).
 // Exposes a clean C ABI consumed by Blood via extern service FFI.
 
+#include <chrono>
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <mma.h>
@@ -1122,7 +1123,60 @@ static void extract_mel_features(
 
 // ---------------- C ABI ----------------
 
+// ---------------- Keep-awake ----------------
+// An idle GPU drops to a few hundred MHz and needs ~300 ms of real work to clock back up, which used to
+// cost more than the transcription itself. While the user is still talking we hold the clocks up with a
+// single spinning thread: the driver sees a busy GPU, but almost no silicon is switching.
+
+__global__ void k_spin(long long cycles) {
+    long long t0 = clock64();
+    while (clock64() - t0 < cycles) { }
+}
+
+static bool spin_and_wait(long long cycles, cudaStream_t stream, cudaEvent_t done) {
+    k_spin<<<1, 1, 0, stream>>>(cycles);
+    return cudaEventRecord(done, stream) == cudaSuccess && cudaEventSynchronize(done) == cudaSuccess;
+}
+
 extern "C" {
+
+// Call repeatedly from one thread while recording. `first` starts a new recording.
+// Returns 1 after holding the GPU busy for ~3 ms, 0 if something else already keeps it fast, < 0 on error.
+int bw_cohere_keep_awake(int first) {
+    static cudaStream_t stream = nullptr;
+    static cudaEvent_t done = nullptr;
+    static double full_khz = 0.0;
+    static bool holding = false;
+    if (first) holding = false;
+    if (!stream) {
+        int dev = 0;
+        int khz = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&khz, cudaDevAttrClockRate, dev) != cudaSuccess) return -1;
+        full_khz = (double)khz;
+        if (cudaStreamCreate(&stream) != cudaSuccess) { stream = nullptr; return -1; }
+        // Blocking sync sleeps instead of burning a CPU core while we wait.
+        if (cudaEventCreateWithFlags(&done, cudaEventBlockingSync | cudaEventDisableTiming) != cudaSuccess) {
+            cudaStreamDestroy(stream);
+            stream = nullptr;
+            return -1;
+        }
+    }
+    if (!holding) {
+        // A fixed number of cycles takes longer on a slow clock, so timing it reveals the clock.
+        // (NVML could report it directly, but loading NVML costs 25 MB of RAM.)
+        const long long PROBE = 1000000LL;
+        double best_ms = 1e9;
+        for (int i = 0; i < 2; i++) {
+            auto t0 = std::chrono::steady_clock::now();
+            if (!spin_and_wait(PROBE, stream, done)) return -1;
+            best_ms = std::min(best_ms, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        }
+        if ((double)PROBE / best_ms >= 0.7 * full_khz) return 0;
+        holding = true;
+    }
+    if (!spin_and_wait(5000000LL, stream, done)) return -1;
+    return 1;
+}
 
 void *bw_cohere_load_ex(const char *safetensors_path, int use_int8) {
     // Verify a CUDA sm_80+ device is available before allocating anything

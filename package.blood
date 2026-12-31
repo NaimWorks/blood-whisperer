@@ -8,7 +8,12 @@ Package {
             "bw_shim_cohere_load",
             "bw_shim_cohere_free",
             "bw_shim_cohere_transcribe",
+            "bw_ahead_start",
+            "bw_ahead_submit",
+            "bw_ahead_take",
+            "bw_ahead_stop",
             "bw_rec_start",
+            "bw_rec_count",
             "bw_rec_poll",
             "bw_rec_stop",
             "bw_rec_copy",
@@ -42,7 +47,7 @@ Package {
                 "native/protocols/xdg-shell-protocol.c",
             ]
             include_dirs: ["native", "native/protocols"]
-            c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra"]
+            c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra", "-pthread"]
             libs: ["wayland-client", "dl", "m"]
         }
     }

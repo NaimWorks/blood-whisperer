@@ -1,0 +1,335 @@
+namespace blood_whisperer
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn skip_ws(s: str, start_pos: u64) -> u64 {
+    let pos = start_pos
+    let n = s.len()
+    while pos < n && is_ws(s.byte(pos)) {
+        pos = pos + 1u64
+    }
+    pos
+}
+
+priv fn hex_val(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i64().to_i32() }
+    if b >= 65u8 && b <= 70u8 { return (b - 55u8).to_i64().to_i32() }
+    if b >= 97u8 && b <= 102u8 { return (b - 87u8).to_i64().to_i32() }
+    -1
+}
+
+priv fn parse_hex4(s: str, pos: u64) -> i32 {
+    if pos + 4u64 > s.len() { return -1 }
+    let a = hex_val(s.byte(pos))
+    let b = hex_val(s.byte(pos + 1u64))
+    let c = hex_val(s.byte(pos + 2u64))
+    let d = hex_val(s.byte(pos + 3u64))
+    if a < 0 || b < 0 || c < 0 || d < 0 { return -1 }
+    (a << 12) | (b << 8) | (c << 4) | d
+}
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u64().to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u64().to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u64().to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u64().to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u64().to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u64().to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u64().to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u64().to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u64().to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u64().to_u8())
+    }
+}
+
+/// Parses a JSON string literal starting at `pos` (which must point at `"`).
+/// Returns `(decoded_string, next_pos_after_closing_quote)` or `Option.None`.
+pub fn json_parse_string(s: str, start_pos: u64) -> Option<(str, u64)> {
+    let pos = start_pos
+    let n = s.len()
+    if pos >= n || s.byte(pos) != 34u8 { return Option.None }
+    pos = pos + 1u64
+    let out = std.bytes.Bytes.new()
+    while pos < n {
+        let b = s.byte(pos)
+        if b == 34u8 {
+            let decoded = try { out.to_str()? } catch { _ => return Option.None }
+            return Option.Some((decoded, pos + 1u64))
+        }
+        if b == 92u8 {
+            pos = pos + 1u64
+            if pos >= n { return Option.None }
+            let esc = s.byte(pos)
+            if esc == 34u8 { out.push_byte(34u8); pos = pos + 1u64 }
+            else if esc == 92u8 { out.push_byte(92u8); pos = pos + 1u64 }
+            else if esc == 47u8 { out.push_byte(47u8); pos = pos + 1u64 }
+            else if esc == 98u8 { out.push_byte(8u8); pos = pos + 1u64 }
+            else if esc == 102u8 { out.push_byte(12u8); pos = pos + 1u64 }
+            else if esc == 110u8 { out.push_byte(10u8); pos = pos + 1u64 }
+            else if esc == 114u8 { out.push_byte(13u8); pos = pos + 1u64 }
+            else if esc == 116u8 { out.push_byte(9u8); pos = pos + 1u64 }
+            else if esc == 117u8 {
+                let h1 = parse_hex4(s, pos + 1u64)
+                if h1 < 0 { return Option.None }
+                pos = pos + 5u64
+                if h1 >= 0xD800 && h1 <= 0xDBFF && pos + 6u64 <= n && s.byte(pos) == 92u8 && s.byte(pos + 1u64) == 117u8 {
+                    let h2 = parse_hex4(s, pos + 2u64)
+                    if h2 >= 0xDC00 && h2 <= 0xDFFF {
+                        pos = pos + 6u64
+                        let cp = 0x10000u32 + (((h1 - 0xD800).to_u64().to_u32()) << 10u32) + ((h2 - 0xDC00).to_u64().to_u32())
+                        push_utf8_cp(mut out, cp)
+                    } else {
+                        push_utf8_cp(mut out, h1.to_u64().to_u32())
+                    }
+                } else {
+                    push_utf8_cp(mut out, h1.to_u64().to_u32())
+                }
+            } else {
+                out.push_byte(esc)
+                pos = pos + 1u64
+            }
+        } else {
+            out.push_byte(b)
+            pos = pos + 1u64
+        }
+    }
+    Option.None
+}
+
+priv fn json_skip_string(s: str, start_pos: u64) -> u64 {
+    let pos = start_pos
+    let n = s.len()
+    if pos >= n || s.byte(pos) != 34u8 { return pos }
+    pos = pos + 1u64
+    while pos < n {
+        let b = s.byte(pos)
+        if b == 92u8 {
+            pos = pos + 2u64
+        } else if b == 34u8 {
+            return pos + 1u64
+        } else {
+            pos = pos + 1u64
+        }
+    }
+    n
+}
+
+priv fn json_skip_value(s: str, start_pos: u64) -> u64 {
+    let pos = start_pos
+    let n = s.len()
+    pos = skip_ws(s, pos)
+    if pos >= n { return n }
+    let b = s.byte(pos)
+    if b == 34u8 { return json_skip_string(s, pos) }
+    if b == 123u8 || b == 91u8 {
+        let depth: i32 = 1
+        pos = pos + 1u64
+        while pos < n && depth > 0 {
+            let c = s.byte(pos)
+            if c == 34u8 {
+                pos = json_skip_string(s, pos)
+            } else if c == 123u8 || c == 91u8 {
+                depth = depth + 1
+                pos = pos + 1u64
+            } else if c == 125u8 || c == 93u8 {
+                depth = depth - 1
+                pos = pos + 1u64
+            } else {
+                pos = pos + 1u64
+            }
+        }
+        return pos
+    }
+    while pos < n {
+        let c = s.byte(pos)
+        if c == 44u8 || c == 125u8 || c == 93u8 || is_ws(c) { break }
+        pos = pos + 1u64
+    }
+    pos
+}
+
+/// Finds the start index of the value for `target_key` inside the JSON object starting at `obj_pos` (which points at `{`).
+pub fn json_find_field(s: str, obj_pos: u64, target_key: str) -> Option<u64> {
+    let n = s.len()
+    let pos = skip_ws(s, obj_pos)
+    if pos >= n || s.byte(pos) != 123u8 { return Option.None }
+    pos = skip_ws(s, pos + 1u64)
+    while pos < n && s.byte(pos) != 125u8 {
+        let .Some((k, after_k)) = json_parse_string(s, pos) else { return Option.None }
+        pos = skip_ws(s, after_k)
+        if pos >= n || s.byte(pos) != 58u8 { return Option.None }
+        pos = skip_ws(s, pos + 1u64)
+        if k == target_key {
+            return Option.Some(pos)
+        }
+        pos = skip_ws(s, json_skip_value(s, pos))
+        if pos < n && s.byte(pos) == 44u8 {
+            pos = skip_ws(s, pos + 1u64)
+        }
+    }
+    Option.None
+}
+
+/// Parses a JSON object `{ "k": "v", ... }` starting at `obj_pos` into `Vec<(str, str)>`.
+pub fn json_parse_string_map(s: str, obj_pos: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let n = s.len()
+    let pos = skip_ws(s, obj_pos)
+    if pos >= n || s.byte(pos) != 123u8 { return out }
+    pos = skip_ws(s, pos + 1u64)
+    while pos < n && s.byte(pos) != 125u8 {
+        let .Some((k, after_k)) = json_parse_string(s, pos) else { break }
+        pos = skip_ws(s, after_k)
+        if pos >= n || s.byte(pos) != 58u8 { break }
+        pos = skip_ws(s, pos + 1u64)
+        if pos < n && s.byte(pos) == 34u8 {
+            let .Some((v, after_v)) = json_parse_string(s, pos) else { break }
+            out.push((k, v))
+            pos = skip_ws(s, after_v)
+        } else {
+            pos = skip_ws(s, json_skip_value(s, pos))
+        }
+        if pos < n && s.byte(pos) == 44u8 {
+            pos = skip_ws(s, pos + 1u64)
+        }
+    }
+    out
+}
+
+priv fn json_parse_i32(s: str, start_pos: u64) -> Option<(i32, u64)> {
+    let pos = start_pos
+    let n = s.len()
+    pos = skip_ws(s, pos)
+    if pos >= n { return Option.None }
+    let neg = false
+    if s.byte(pos) == 45u8 {
+        neg = true
+        pos = pos + 1u64
+    }
+    let start = pos
+    let val: i64 = 0i64
+    while pos < n {
+        let b = s.byte(pos)
+        if b >= 48u8 && b <= 57u8 {
+            val = val * 10i64 + (b - 48u8).to_i64()
+            pos = pos + 1u64
+        } else {
+            break
+        }
+    }
+    if pos == start { return Option.None }
+    let signed = if neg { 0i64 - val } else { val }
+    Option.Some((signed.to_i32(), pos))
+}
+
+/// Parses a JSON object `{ "token": 123, ... }` starting at `obj_pos` into `Vec<(str, i32)>`.
+pub fn json_parse_int_map(s: str, obj_pos: u64) -> Vec<(str, i32)> {
+    let out: Vec<(str, i32)> = []
+    let n = s.len()
+    let pos = skip_ws(s, obj_pos)
+    if pos >= n || s.byte(pos) != 123u8 { return out }
+    pos = skip_ws(s, pos + 1u64)
+    while pos < n && s.byte(pos) != 125u8 {
+        let .Some((k, after_k)) = json_parse_string(s, pos) else { break }
+        pos = skip_ws(s, after_k)
+        if pos >= n || s.byte(pos) != 58u8 { break }
+        pos = skip_ws(s, pos + 1u64)
+        let .Some((v, after_v)) = json_parse_i32(s, pos) else {
+            pos = skip_ws(s, json_skip_value(s, pos))
+            if pos < n && s.byte(pos) == 44u8 { pos = skip_ws(s, pos + 1u64) }
+            continue
+        }
+        out.push((k, v))
+        pos = skip_ws(s, after_v)
+        if pos < n && s.byte(pos) == 44u8 {
+            pos = skip_ws(s, pos + 1u64)
+        }
+    }
+    out
+}
+
+/// Parses HuggingFace `added_tokens` array at `arr_pos` and returns IDs where `"special": true`.
+pub fn json_parse_special_token_ids(s: str, arr_pos: u64) -> Vec<i32> {
+    let out: Vec<i32> = []
+    let n = s.len()
+    let pos = skip_ws(s, arr_pos)
+    if pos >= n || s.byte(pos) != 91u8 { return out }
+    pos = skip_ws(s, pos + 1u64)
+    while pos < n && s.byte(pos) != 93u8 {
+        if s.byte(pos) == 123u8 {
+            let id_val: i32 = -1
+            let is_special = false
+            if json_find_field(s, pos, "id") is .Some(id_pos) {
+                if json_parse_i32(s, id_pos) is .Some((v, _)) {
+                    id_val = v
+                }
+            }
+            if json_find_field(s, pos, "special") is .Some(sp_pos) {
+                if sp_pos + 4u64 <= n && s[sp_pos..sp_pos + 4u64] == "true" {
+                    is_special = true
+                }
+            }
+            if is_special && id_val >= 0 {
+                out.push(id_val)
+            }
+        }
+        pos = skip_ws(s, json_skip_value(s, pos))
+        if pos < n && s.byte(pos) == 44u8 {
+            pos = skip_ws(s, pos + 1u64)
+        }
+    }
+    out
+}
+
+/// Parses a JSON array of strings `["a", "b", ...]` starting at `arr_pos`.
+pub fn json_parse_string_array(s: str, arr_pos: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let pos = skip_ws(s, arr_pos)
+    if pos >= n || s.byte(pos) != 91u8 { return out }
+    pos = skip_ws(s, pos + 1u64)
+    while pos < n && s.byte(pos) != 93u8 {
+        if s.byte(pos) == 34u8 {
+            let .Some((v, after_v)) = json_parse_string(s, pos) else { break }
+            out.push(v)
+            pos = skip_ws(s, after_v)
+        } else {
+            pos = skip_ws(s, json_skip_value(s, pos))
+        }
+        if pos < n && s.byte(pos) == 44u8 {
+            pos = skip_ws(s, pos + 1u64)
+        }
+    }
+    out
+}
+
+test "json_util parses escapes, string maps, int maps, and added_tokens" {
+    let doc = "{\"word_overrides\":{\"foobaz\":\"FooBaz\",\"u\":\"\\u2581hello\"},\"model\":{\"vocab\":{\"\\u2581\":13764,\"<|en|>\":62}},\"added_tokens\":[{\"id\":0,\"special\":true},{\"id\":5,\"special\":false},{\"id\":3,\"special\":true}]}"
+    let wo_pos = json_find_field(doc, 0u64, "word_overrides")
+    assert wo_pos.is_some()
+    let pairs = json_parse_string_map(doc, wo_pos.unwrap_or(0u64))
+    assert pairs.len() == 2u64
+    assert pairs[0u64].0 == "foobaz"
+    assert pairs[0u64].1 == "FooBaz"
+    assert pairs[1u64].1 == "\u{2581}hello"
+
+    let m_pos = json_find_field(doc, 0u64, "model").unwrap_or(0u64)
+    let v_pos = json_find_field(doc, m_pos, "vocab").unwrap_or(0u64)
+    let vocab = json_parse_int_map(doc, v_pos)
+    assert vocab.len() == 2u64
+    assert vocab[0u64].0 == "\u{2581}"
+    assert vocab[0u64].1 == 13764
+    assert vocab[1u64].1 == 62
+
+    let at_pos = json_find_field(doc, 0u64, "added_tokens").unwrap_or(0u64)
+    let specials = json_parse_special_token_ids(doc, at_pos)
+    assert specials.len() == 2u64
+    assert specials[0u64] == 0
+    assert specials[1u64] == 3
+}

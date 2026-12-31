@@ -1,0 +1,10 @@
+.blood/
+out/
+native/lib/*.so
+*.o
+*.safetensors
+*.wav
+!assets/sounds/*.wav
+*.log
+.env
+/config.json

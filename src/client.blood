@@ -1,0 +1,83 @@
+namespace blood_whisperer
+
+pub fn send_daemon_command(xdg_runtime: str, cmd: str, timeout_ms: i32) -> Result<str, str> needs { Native } {
+    let sock = socket_path_for(xdg_runtime)
+    unix_request_str(sock, "$cmd\n", timeout_ms)
+}
+
+pub fn print_out(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str(s)
+    try { std.sys.Stdio.write_out(b.view_of())? } catch { _ => () }
+}
+
+pub fn run_init(home: str, force: bool) needs { std.sys.Fs, std.sys.Stdio } {
+    if home.is_empty() {
+        std.sys.Stdio.eprintln("error: HOME is not set")
+        return
+    }
+    let dir = "$home/.config/blood-whisperer"
+    let cfg_path = default_config_path(home)
+    let exists = try { std.sys.Fs.exists(cfg_path)? } catch { _ => false }
+    if exists && !force {
+        print_out("Config already exists at $cfg_path (pass --force to overwrite).\n")
+    } else {
+        try { std.sys.Fs.make_dir_all(dir)? } catch {
+            _ => {
+                std.sys.Stdio.eprintln("error: failed to create $dir")
+                return
+            }
+        }
+        try { std.sys.write_text(cfg_path, default_config_template())? } catch {
+            _ => {
+                std.sys.Stdio.eprintln("error: failed to write $cfg_path")
+                return
+            }
+        }
+        print_out("Created $cfg_path\n")
+    }
+    print_out("\nNext steps:\n")
+    print_out("  1. Download Cohere Transcribe 2.0 Nano:\n")
+    print_out("       hf download CohereLabs/cohere-transcribe-2.0-nano --local-dir ~/.local/share/blood-whisperer-models/cohere-transcribe-2.0-nano\n")
+    print_out("  2. Start the daemon:\n")
+    print_out("       blood-whisperer daemon\n")
+    print_out("  3. Bind a Wayland hotkey (e.g. Hyprland):\n")
+    print_out("       bind = , Page_Up, exec, blood-whisperer record toggle\n")
+}
+
+pub fn print_models(cfg: Config, home: str, hf_cache: str, hf_home: str) needs { std.sys.Fs, std.sys.Stdio } {
+    print_out("Configured backend : ${cfg.transcription_backend}\n")
+    print_out("Configured model   : ${cfg.effective_model()} (${cfg.quant})\n")
+    let cfg_label = if cfg.source_path.is_empty() { "(defaults)" } else { cfg.source_path }
+    print_out("Config file        : $cfg_label\n")
+    print_out("Word overrides     : ${cfg.word_overrides.len()}\n\n")
+    print_out("Backends:\n")
+    let list = list_supported_backends()
+    for i in 0u64..list.len() {
+        let b = list[i]
+        print_out("  [${b.status}] ${b.id} - ${b.display_name}\n")
+        print_out("          ${b.notes}\n")
+    }
+    print_out("\nLocal Cohere model cache check:\n")
+    let specs: Vec<str> = ["2.0-nano", "2.0"]
+    for i in 0u64..specs.len() {
+        let sp = specs[i]
+        match resolve_cohere_model_dir(sp, cfg.model_cache_dir, home, hf_cache, hf_home) {
+            .Ok(dir) => print_out("  [cached] cohere-transcribe/$sp -> $dir\n"),
+            .Err(_) => print_out("  [absent] cohere-transcribe/$sp\n"),
+        }
+    }
+}
+
+pub fn print_usage() needs { std.sys.Stdio } {
+    print_out("Blood Whisperer (blood-whisperer 0.1.0) - Native Blood + CUDA Wayland speech-to-text daemon\n\n")
+    print_out("Usage:\n")
+    print_out("  blood-whisperer init [--force]       Create ~/.config/blood-whisperer/config.json\n")
+    print_out("  blood-whisperer daemon               Start the resident dictation daemon (0 ms hot VRAM)\n")
+    print_out("  blood-whisperer record toggle        Toggle recording on the running daemon\n")
+    print_out("  blood-whisperer record start         Start recording\n")
+    print_out("  blood-whisperer record stop          Stop recording, transcribe, and inject text\n")
+    print_out("  blood-whisperer transcribe <wav>     Transcribe a WAV file (uses hot daemon if running)\n")
+    print_out("  blood-whisperer status               Show daemon status JSON\n")
+    print_out("  blood-whisperer models               List supported backends & locally cached models\n")
+    print_out("  blood-whisperer quit                 Shut down the running daemon\n")
+}

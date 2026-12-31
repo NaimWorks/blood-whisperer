@@ -1,0 +1,300 @@
+namespace blood_whisperer
+
+priv fn write_rec_status(xdg_runtime: str, active: bool) needs { std.sys.Fs } {
+    let dir = runtime_dir_for(xdg_runtime)
+    try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
+    let val = if active { "true\n" } else { "false\n" }
+    try { std.sys.write_text(recording_status_path_for(xdg_runtime), val)? } catch { _ => () }
+}
+
+priv fn reply_str(client_fd: i32, text: str) needs { Native } {
+    let b = std.bytes.of_str(text)
+    Native.unix_reply_close(client_fd, b.view_of())
+}
+
+priv fn copy_recorded_pcm(total_samples: i64) -> Vec<f32> needs { Native } {
+    if total_samples <= 0i64 { return [] }
+    let n = total_samples.to_u64()
+    let pcm = Vec.filled<f32>(n, 0.0f32)
+    let got = Native.rec_copy(0u64, mut pcm.items.slice_mut(0u64, n))
+    if got < total_samples {
+        let trimmed: Vec<f32> = Vec.with_capacity<f32>(if got > 0i64 { got.to_u64() } else { 0u64 })
+        let lim = if got > 0i64 { got.to_u64() } else { 0u64 }
+        for i in 0u64..lim { trimmed.push(pcm[i]) }
+        return trimmed
+    }
+    pcm
+}
+
+priv fn begin_recording(cfg: Config, xdg_runtime: str) -> bool needs { std.sys.Fs, Native } {
+    if cfg.mute_equibop {
+        equibop_push_to_mute(xdg_runtime, true)
+    }
+    if Native.rec_start() != 0 {
+        play_chime_or_default(cfg.error_sound_path, "low-bong-error.wav")
+        if cfg.mute_equibop { equibop_push_to_mute(xdg_runtime, false) }
+        return false
+    }
+    write_rec_status(xdg_runtime, true)
+    play_chime_or_default(cfg.start_sound_path, "low-bong-start.wav")
+    if cfg.mic_osd_style != "none" {
+        Native.osd_update_live(1)
+    }
+    true
+}
+
+priv fn finish_and_inject(backend: LoadedBackend, cfg: Config, xdg_runtime: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    let n_samples = Native.rec_stop()
+    write_rec_status(xdg_runtime, false)
+    play_chime_or_default(cfg.stop_sound_path, "low-bong-stop.wav")
+    if cfg.mic_osd_style != "none" {
+        Native.osd_update(2, 0.0f32)
+    }
+
+    let pcm = copy_recorded_pcm(n_samples)
+    Native.rec_clear()
+
+    let speech = analyze_speech(pcm.view_of(), cfg.min_audio_ms, cfg.silence_rms_threshold, cfg.min_speech_ms)
+    if !speech.has_speech {
+        let secs = pcm.len().to_f64() / 16000.0
+        std.sys.Stdio.eprintln("[blood-whisperer] skipped silent/short clip (${secs}s, active=${speech.active_ms}ms, peak_rms=${speech.peak_rms})")
+        if cfg.mic_osd_style != "none" { Native.osd_hide() }
+        if cfg.mute_equibop { equibop_push_to_mute(xdg_runtime, false) }
+        return Result.Ok("")
+    }
+
+    let opts = TranscribeOptions {
+        language: cfg.language.clone(),
+        mode: cfg.cohere_transcribe_mode.clone(),
+    }
+    let res = backend.transcribe(pcm.view_of(), opts)
+    if cfg.mute_equibop {
+        equibop_push_to_mute(xdg_runtime, false)
+    }
+
+    match res {
+        .Err(err) => {
+            play_chime_or_default(cfg.error_sound_path, "low-bong-error.wav")
+            Result.Err(err)
+        }
+        .Ok(tr) => {
+            let final_text = apply_word_overrides(tr.text, cfg.word_overrides)
+            if is_hallucination_text(final_text, cfg.hallucination_markers) {
+                if cfg.log_transcripts {
+                    std.sys.Stdio.eprintln("[blood-whisperer] filtered hallucination: $final_text")
+                } else {
+                    std.sys.Stdio.eprintln("[blood-whisperer] filtered hallucination (${final_text.len()} bytes)")
+                }
+                return Result.Ok("")
+            }
+            if !final_text.is_empty() {
+                let inj = inject_text(final_text, cfg.inject_method, cfg.restore_clipboard)
+                match inj {
+                    .Err(e) => {
+                        play_chime_or_default(cfg.error_sound_path, "low-bong-error.wav")
+                        return Result.Err("inject failed: $e")
+                    }
+                    .Ok(via) => {
+                        let secs = (pcm.len().to_f64() / 16000.0)
+                        if cfg.log_transcripts {
+                            std.sys.Stdio.eprintln("[blood-whisperer] ${secs}s audio -> ${tr.inference_ms}ms (${via}): $final_text")
+                        } else {
+                            std.sys.Stdio.eprintln("[blood-whisperer] ${secs}s audio -> ${tr.inference_ms}ms (${via}, ${final_text.len()} bytes)")
+                        }
+                    }
+                }
+            }
+            Result.Ok(final_text)
+        }
+    }
+}
+
+pub fn run_daemon(cfg: Config, home: str, xdg_runtime: str, hf_cache: str, hf_home: str) -> i32 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    let dir = runtime_dir_for(xdg_runtime)
+    try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
+    let sock_path = socket_path_for(xdg_runtime)
+    let lock_path = "$dir/daemon.lock"
+    let lock_c = c_bytes(lock_path)
+    let lock_fd = Native.acquire_lock(lock_c.view_of())
+    if lock_fd < 0 {
+        std.sys.Stdio.eprintln("[blood-whisperer] daemon already running (lock held: $lock_path)")
+        return 1
+    }
+
+    let t0 = Native.now_ms()
+    std.sys.Stdio.eprintln("[blood-whisperer] loading backend=${cfg.transcription_backend} model=${cfg.effective_model()} quant=${cfg.quant} overrides=${cfg.word_overrides.len()}")
+    let backend = match load_backend(cfg, home, hf_cache, hf_home) {
+        .Ok(b) => b,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("[blood-whisperer] ERROR: $e")
+            Native.unix_close(lock_fd)
+            return 1
+        }
+    }
+    let load_ms = Native.now_ms() - t0
+    std.sys.Stdio.eprintln("[blood-whisperer] ready in ${load_ms}ms (pid=${Native.getpid()}, sock=$sock_path)")
+
+    let sock_c = c_bytes(sock_path)
+    let srv_fd = Native.unix_listen(sock_c.view_of())
+    if srv_fd < 0 {
+        std.sys.Stdio.eprintln("[blood-whisperer] ERROR: failed to bind Unix socket $sock_path")
+        backend.unload()
+        Native.unix_close(lock_fd)
+        return 1
+    }
+    write_rec_status(xdg_runtime, false)
+
+    let recording = false
+    let running = true
+    let osd_outro_mode: i32 = 0
+    let osd_outro_until_ms: i64 = 0i64
+    let cmd_buf = Vec.filled<u8>(4096u64, 0u8)
+    let client_fd: i32 = -1
+
+    while running {
+        let animating = recording || osd_outro_mode != 0
+        let timeout_ms: i32 = if animating { 16 } else { 500 }
+        let n = Native.unix_poll_cmd(srv_fd, mut cmd_buf.items.slice_mut(0u64, 4096u64), timeout_ms, mut client_fd)
+
+        if recording {
+            let _ = Native.rec_poll()
+            if cfg.mic_osd_style != "none" {
+                Native.osd_update_live(1)
+            }
+        } else if osd_outro_mode != 0 {
+            let now = Native.now_ms()
+            if now >= osd_outro_until_ms {
+                osd_outro_mode = 0
+                if cfg.mic_osd_style != "none" { Native.osd_hide() }
+            } else if cfg.mic_osd_style != "none" {
+                Native.osd_update(osd_outro_mode, 0.0f32)
+            }
+        }
+
+        if n <= 0 { continue }
+        let raw_vec: Vec<u8> = Vec.with_capacity<u8>(n.to_u64())
+        for i in 0u64..n.to_u64() { raw_vec.push(cmd_buf[i]) }
+        let raw_cmd = try { std.text.from_utf8(raw_vec)?.trim() } catch { _ => "" }
+
+        if raw_cmd == "toggle" {
+            if !recording {
+                osd_outro_mode = 0
+                recording = begin_recording(cfg, xdg_runtime)
+                reply_str(client_fd, if recording { "recording\n" } else { "error: failed to start recording\n" })
+            } else {
+                recording = false
+                match finish_and_inject(backend, cfg, xdg_runtime) {
+                    .Ok(txt) => {
+                        if cfg.mic_osd_style != "none" {
+                            if !txt.is_empty() {
+                                osd_outro_mode = 3
+                                osd_outro_until_ms = Native.now_ms() + 1020i64
+                                Native.osd_update(3, 0.0f32)
+                            } else {
+                                osd_outro_mode = 0
+                                Native.osd_hide()
+                            }
+                        }
+                        reply_str(client_fd, "ok: $txt\n")
+                    }
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("[blood-whisperer] $e")
+                        if cfg.mic_osd_style != "none" {
+                            osd_outro_mode = 4
+                            osd_outro_until_ms = Native.now_ms() + 800i64
+                            Native.osd_update(4, 0.0f32)
+                        }
+                        reply_str(client_fd, "error: $e\n")
+                    }
+                }
+            }
+        } else if raw_cmd == "start" {
+            if !recording {
+                osd_outro_mode = 0
+                recording = begin_recording(cfg, xdg_runtime)
+            }
+            reply_str(client_fd, if recording { "recording\n" } else { "error: failed to start recording\n" })
+        } else if raw_cmd == "stop" {
+            if recording {
+                recording = false
+                match finish_and_inject(backend, cfg, xdg_runtime) {
+                    .Ok(txt) => {
+                        if cfg.mic_osd_style != "none" {
+                            if !txt.is_empty() {
+                                osd_outro_mode = 3
+                                osd_outro_until_ms = Native.now_ms() + 1020i64
+                                Native.osd_update(3, 0.0f32)
+                            } else {
+                                osd_outro_mode = 0
+                                Native.osd_hide()
+                            }
+                        }
+                        reply_str(client_fd, "ok: $txt\n")
+                    }
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("[blood-whisperer] $e")
+                        if cfg.mic_osd_style != "none" {
+                            osd_outro_mode = 4
+                            osd_outro_until_ms = Native.now_ms() + 800i64
+                            Native.osd_update(4, 0.0f32)
+                        }
+                        reply_str(client_fd, "error: $e\n")
+                    }
+                }
+            } else {
+                reply_str(client_fd, "idle\n")
+            }
+        } else if raw_cmd == "status" {
+            let rec_s = if recording { "true" } else { "false" }
+            let js = "{\"pid\":${Native.getpid()},\"backend\":\"${backend.backend_id()}\",\"model\":\"${backend.model_label()}\",\"recording\":$rec_s,\"overrides\":${cfg.word_overrides.len()},\"osd\":\"${cfg.mic_osd_style}\"}\n"
+            reply_str(client_fd, js)
+        } else if raw_cmd.starts_with("transcribe ") {
+            let wav_path = raw_cmd[11u64..raw_cmd.len()].trim()
+            match load_wav_16k_mono(wav_path) {
+                .Err(e) => reply_str(client_fd, "error: $e\n"),
+                .Ok(pcm) => {
+                    if pcm.len() < 320u64 {
+                        reply_str(client_fd, "\n")
+                    } else {
+                        let opts = TranscribeOptions {
+                            language: cfg.language.clone(),
+                            mode: cfg.cohere_transcribe_mode.clone(),
+                        }
+                        match backend.transcribe(pcm.view_of(), opts) {
+                            .Err(e) => reply_str(client_fd, "error: $e\n"),
+                            .Ok(tr) => {
+                                let out_text = apply_word_overrides(tr.text, cfg.word_overrides)
+                                reply_str(client_fd, "$out_text\n")
+                            }
+                        }
+                    }
+                }
+            }
+        } else if raw_cmd == "osd-demo" {
+            if cfg.mic_osd_style != "none" {
+                Native.osd_update(1, 0.35f32)
+            }
+            reply_str(client_fd, "osd-shown\n")
+        } else if raw_cmd == "osd-hide" {
+            Native.osd_hide()
+            reply_str(client_fd, "osd-hidden\n")
+        } else if raw_cmd == "quit" {
+            reply_str(client_fd, "bye\n")
+            running = false
+        } else {
+            reply_str(client_fd, "error: unknown command '$raw_cmd'\n")
+        }
+    }
+
+    if recording {
+        let _ = Native.rec_stop()
+        Native.rec_clear()
+    }
+    Native.osd_hide()
+    write_rec_status(xdg_runtime, false)
+    Native.unix_close(srv_fd)
+    Native.unix_close(lock_fd)
+    backend.unload()
+    std.sys.Stdio.eprintln("[blood-whisperer] stopped cleanly")
+    0
+}

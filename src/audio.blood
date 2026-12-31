@@ -1,0 +1,209 @@
+namespace blood_whisperer
+
+priv fn read_u16_le(b: [u8], off: u64) -> u16 {
+    let lo = b[off].to_u64()
+    let hi = b[off + 1u64].to_u64()
+    (lo | (hi << 8u64)).to_u16()
+}
+
+priv fn read_u32_le(b: [u8], off: u64) -> u32 {
+    let b0 = b[off].to_u64()
+    let b1 = b[off + 1u64].to_u64()
+    let b2 = b[off + 2u64].to_u64()
+    let b3 = b[off + 3u64].to_u64()
+    (b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64)).to_u32()
+}
+
+priv fn read_i16_le(b: [u8], off: u64) -> i32 {
+    let u = read_u16_le(b, off).to_u64().to_i32()
+    if u >= 32768 { u - 65536 } else { u }
+}
+
+/// Reads a RIFF/WAVE file (16-bit PCM or 32-bit float, mono or multi-channel)
+/// and returns 16 kHz mono f32 samples in `[-1.0, 1.0]`.
+pub fn load_wav_16k_mono(path: str) -> Result<Vec<f32>, str> needs { std.sys.Fs } {
+    let data = try { std.sys.Fs.read(path)? } catch {
+        _ => return Result.Err("failed to read WAV file: $path")
+    }
+    let bytes = data.view_of()
+    let n = bytes.len()
+    if n < 44u64 {
+        return Result.Err("WAV file too small: $path")
+    }
+    if bytes[0u64] != 82u8 || bytes[1u64] != 73u8 || bytes[2u64] != 70u8 || bytes[3u64] != 70u8 {
+        return Result.Err("not a RIFF/WAV file: $path")
+    }
+
+    let audio_fmt: u16 = 0u16
+    let channels: u16 = 1u16
+    let sample_rate: u32 = 16000u32
+    let bits_per_sample: u16 = 16u16
+    let data_off: u64 = 0u64
+    let data_len: u64 = 0u64
+
+    let off: u64 = 12u64
+    while off + 8u64 <= n {
+        let c0 = bytes[off]
+        let c1 = bytes[off + 1u64]
+        let c2 = bytes[off + 2u64]
+        let c3 = bytes[off + 3u64]
+        let sz = read_u32_le(bytes, off + 4u64).to_u64()
+        let body = off + 8u64
+        if body > n { break }
+
+        // "fmt "
+        if c0 == 102u8 && c1 == 109u8 && c2 == 116u8 && c3 == 32u8 && body + 16u64 <= n {
+            audio_fmt = read_u16_le(bytes, body)
+            channels = read_u16_le(bytes, body + 2u64)
+            sample_rate = read_u32_le(bytes, body + 4u64)
+            bits_per_sample = read_u16_le(bytes, body + 14u64)
+        }
+        // "data"
+        if c0 == 100u8 && c1 == 97u8 && c2 == 116u8 && c3 == 97u8 {
+            data_off = body
+            let rem = n - body
+            data_len = if sz == 0u64 || sz > rem { rem } else { sz }
+            break
+        }
+        let step = sz + (sz & 1u64)
+        off = body + step
+    }
+
+    if data_off == 0u64 || data_len == 0u64 {
+        return Result.Err("WAV missing data chunk: $path")
+    }
+    if channels == 0u16 {
+        return Result.Err("WAV has 0 channels: $path")
+    }
+    if sample_rate == 0u32 {
+        return Result.Err("WAV has invalid sample rate 0: $path")
+    }
+    if !(audio_fmt == 1u16 && bits_per_sample == 16u16) && !(audio_fmt == 3u16 && bits_per_sample == 32u16) {
+        return Result.Err("unsupported WAV format (fmt=$audio_fmt, bits=$bits_per_sample); expected 16-bit PCM or 32-bit float")
+    }
+
+    let bps = (bits_per_sample / 8u16).to_u64()
+    let ch = channels.to_u64()
+    let frame_bytes = bps * ch
+    let num_frames = data_len / frame_bytes
+    let mono: Vec<f32> = Vec.with_capacity<f32>(num_frames)
+    let inv_ch = 1.0f32 / ch.to_f64().to_f32()
+
+    for f in 0u64..num_frames {
+        let base = data_off + f * frame_bytes
+        let acc: f32 = 0.0f32
+        for c in 0u64..ch {
+            let p = base + c * bps
+            if audio_fmt == 1u16 {
+                let v = read_i16_le(bytes, p).to_f64().to_f32() / 32768.0f32
+                acc = acc + v
+            } else {
+                let bits = read_u32_le(bytes, p)
+                acc = acc + std.f32.from_bits(bits)
+            }
+        }
+        mono.push(acc * inv_ch)
+    }
+
+    if sample_rate == 16000u32 || mono.is_empty() {
+        return Result.Ok(mono)
+    }
+
+    // Linear resample to 16 kHz if input WAV uses a different sample rate (e.g. 22050/44100/48000 Hz)
+    let ratio = sample_rate.to_f64() / 16000.0
+    let out_len = ((mono.len().to_f64()) / ratio).to_u64()
+    let resampled: Vec<f32> = Vec.with_capacity<f32>(out_len)
+    let last_idx = mono.len() - 1u64
+    for i in 0u64..out_len {
+        let src = i.to_f64() * ratio
+        let i0 = src.to_u64()
+        let frac = (src - i0.to_f64()).to_f32()
+        let s0 = if i0 <= last_idx { mono[i0] } else { mono[last_idx] }
+        let s1 = if i0 + 1u64 <= last_idx { mono[i0 + 1u64] } else { s0 }
+        resampled.push(s0 + (s1 - s0) * frac)
+    }
+    Result.Ok(resampled)
+}
+
+/// Plays a configured chime path, or falls back to the bundled CC0 chime when empty/`"default"`.
+/// Set `cfg_path` to `"none"` or `"off"` to disable chimes.
+pub fn play_chime_or_default(cfg_path: str, default_filename: str) needs { Native } {
+    let p = c_bytes(cfg_path)
+    let d = c_bytes(default_filename)
+    Native.play_sound_or_default(p.view_of(), d.view_of())
+}
+
+pub struct SpeechCheck {
+    pub has_speech: bool,
+    pub peak_rms: f64,
+    pub active_ms: u64,
+}
+
+/// Checks whether 16 kHz PCM contains actual speech rather than a short spam-tap,
+/// room noise, or isolated mechanical key clicks.
+/// Uses 20ms (320-sample) frames so brief 10-25ms keyboard switches don't trigger inference.
+pub fn analyze_speech(pcm: [f32], min_audio_ms: u64, rms_threshold: f64, min_speech_ms: u64) -> SpeechCheck {
+    let n = pcm.len()
+    let min_samples = min_audio_ms * 16u64
+    if n < min_samples || n < 320u64 {
+        return SpeechCheck { has_speech: false, peak_rms: 0.0, active_ms: 0u64 }
+    }
+    let frame_len: u64 = 320u64 // 20 ms at 16 kHz
+    let n_frames = n / frame_len
+    let thresh_sq = rms_threshold * rms_threshold
+    let active_frames: u64 = 0u64
+    let peak_mean_sq: f64 = 0.0
+
+    for f in 0u64..n_frames {
+        let base = f * frame_len
+        let sum_sq: f64 = 0.0
+        for k in 0u64..frame_len {
+            let v = pcm[base + k].to_f64()
+            sum_sq = sum_sq + v * v
+        }
+        let mean_sq = sum_sq / 320.0
+        if mean_sq > peak_mean_sq {
+            peak_mean_sq = mean_sq
+        }
+        if mean_sq >= thresh_sq {
+            active_frames = active_frames + 1u64
+        }
+    }
+
+    // Approximate sqrt via 6 Newton iterations (avoids extra math import)
+    let peak_rms: f64 = if peak_mean_sq > 0.0 {
+        let x = if peak_mean_sq > 1.0 { peak_mean_sq } else { 0.5 }
+        for _ in 0u64..10u64 {
+            x = 0.5 * (x + peak_mean_sq / x)
+        }
+        x
+    } else {
+        0.0
+    }
+    let active_ms = active_frames * 20u64
+    let ok = active_ms >= min_speech_ms
+    SpeechCheck { has_speech: ok, peak_rms, active_ms }
+}
+
+test "analyze_speech rejects short taps, silence, and isolated key clicks, accepts speech" {
+    // 1. Short 150ms tap -> rejected
+    let short_tap = Vec.filled<f32>(2400u64, 0.05f32)
+    assert !analyze_speech(short_tap.view_of(), 350u64, 0.006, 80u64).has_speech
+
+    // 2. 2s quiet room tone (RMS 0.002) -> rejected
+    let room_tone = Vec.filled<f32>(32000u64, 0.002f32)
+    assert !analyze_speech(room_tone.view_of(), 350u64, 0.006, 80u64).has_speech
+
+    // 3. 1s silence with two loud 20ms key clicks (start + end = 40ms < 80ms) -> rejected
+    let clicks = Vec.filled<f32>(16000u64, 0.0005f32)
+    for i in 0u64..320u64 { clicks[i] = 0.25f32 }
+    for i in 15680u64..16000u64 { clicks[i] = 0.25f32 }
+    assert !analyze_speech(clicks.view_of(), 350u64, 0.006, 80u64).has_speech
+
+    // 4. 0.6s clip with 200ms spoken word (RMS 0.03) -> accepted
+    let speech = Vec.filled<f32>(9600u64, 0.001f32)
+    for i in 2000u64..5200u64 { speech[i] = 0.03f32 }
+    let r = analyze_speech(speech.view_of(), 350u64, 0.006, 80u64)
+    assert r.has_speech
+    assert r.active_ms >= 180u64
+}

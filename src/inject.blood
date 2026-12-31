@@ -1,0 +1,119 @@
+namespace blood_whisperer
+
+/// Sends optional Equibop / Discord push-to-mute command over `$XDG_RUNTIME_DIR/equibop.sock` if present.
+pub fn equibop_push_to_mute(xdg_runtime: str, mute: bool) needs { Native } {
+    if xdg_runtime.is_empty() { return }
+    let sock = "$xdg_runtime/equibop.sock"
+    let cmd = if mute { "run-shortcut pushToMute:down\n" } else { "run-shortcut pushToMute:up\n" }
+    let _ = unix_request_str(sock, cmd, 150)
+}
+
+priv fn run_paste_shortcut(shift: bool) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("wtype")
+    cmd.args.push("-M")
+    cmd.args.push("ctrl")
+    if shift {
+        cmd.args.push("-M")
+        cmd.args.push("shift")
+    }
+    cmd.args.push("-k")
+    cmd.args.push("v")
+    if shift {
+        cmd.args.push("-m")
+        cmd.args.push("shift")
+    }
+    cmd.args.push("-m")
+    cmd.args.push("ctrl")
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+priv fn run_paste(text: str, restore_clipboard: bool) -> bool needs { std.sys.Process, Native } {
+    let cap: u64 = 262144u64 // 256 KB restore ceiling; skip restore if clipboard exceeds cap
+    let saved_buf = Vec.filled<u8>(cap, 0u8)
+    let saved_len: i32 = if restore_clipboard {
+        Native.clipboard_get(mut saved_buf.items.slice_mut(0u64, cap))
+    } else {
+        -1
+    }
+
+    let bytes = std.bytes.of_str(text)
+    if Native.clipboard_set(bytes.view_of()) != 0 {
+        return false
+    }
+    let is_term = Native.active_window_is_terminal() != 0
+    let ok = run_paste_shortcut(is_term)
+
+    if restore_clipboard && saved_len >= 0 && saved_len.to_u64() < cap {
+        // Wait 150ms so slower Electron/XWayland apps finish reading the pasted clipboard before restoring
+        Native.sleep_ms(150)
+        let prev: Vec<u8> = Vec.with_capacity<u8>(saved_len.to_u64())
+        for i in 0u64..saved_len.to_u64() { prev.push(saved_buf[i]) }
+        let _ = Native.clipboard_set(prev.view_of())
+    }
+    ok
+}
+
+priv fn run_wtype(text: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("wtype")
+    cmd.args.push("--")
+    cmd.args.push(text.clone())
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+priv fn run_ydotool(text: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("ydotool")
+    cmd.args.push("type")
+    cmd.args.push("--key-delay")
+    cmd.args.push("0")
+    cmd.args.push("--")
+    cmd.args.push(text.clone())
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+/// Injects transcribed text into the active Wayland window.
+/// `method`:
+///   - `"auto"` / `"paste"`: `wl-copy` + `Ctrl+V` (`Ctrl+Shift+V` in terminals), optionally restoring prior clipboard
+///   - `"wtype"`: direct Wayland virtual keyboard typing
+///   - `"ydotool"`: uinput typing
+///   - `"clipboard"` / `"wl-copy"`: copy to clipboard only
+pub fn inject_text(text: str, method: str, restore_clipboard: bool) -> Result<str, str> needs { std.sys.Process, Native } {
+    if text.is_empty() { return Result.Ok("empty") }
+    if method == "paste" {
+        if run_paste(text, restore_clipboard) { return Result.Ok("paste") }
+        return Result.Err("paste injection failed")
+    }
+    if method == "wtype" {
+        if run_wtype(text) { return Result.Ok("wtype") }
+        return Result.Err("wtype failed")
+    }
+    if method == "ydotool" {
+        if run_ydotool(text) { return Result.Ok("ydotool") }
+        return Result.Err("ydotool failed")
+    }
+    if method == "clipboard" || method == "wl-copy" {
+        let bytes = std.bytes.of_str(text)
+        if Native.clipboard_set(bytes.view_of()) == 0 { return Result.Ok("wl-copy") }
+        return Result.Err("wl-copy failed")
+    }
+    if run_paste(text, restore_clipboard) { return Result.Ok("paste") }
+    if run_wtype(text) { return Result.Ok("wtype") }
+    if run_ydotool(text) { return Result.Ok("ydotool") }
+    let bytes = std.bytes.of_str(text)
+    if Native.clipboard_set(bytes.view_of()) == 0 { return Result.Ok("wl-copy") }
+    Result.Err("no Wayland text injector succeeded (tried paste, wtype, ydotool, wl-copy)")
+}

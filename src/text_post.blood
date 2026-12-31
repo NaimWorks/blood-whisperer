@@ -1,0 +1,152 @@
+namespace blood_whisperer
+
+priv fn to_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 95u8
+}
+
+priv fn matches_ci_at(hay: str, pos: u64, needle: str) -> bool {
+    let nlen = needle.len()
+    if pos + nlen > hay.len() { return false }
+    for i in 0u64..nlen {
+        if to_ascii_lower(hay.byte(pos + i)) != to_ascii_lower(needle.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Applies a single case-insensitive word-boundary replacement.
+priv fn replace_word_ci(text: str, find: str, repl: str) -> str {
+    let nlen = find.len()
+    if nlen == 0u64 || text.len() < nlen { return text.clone() }
+    let tlen = text.len()
+    let out = std.bytes.Bytes.with_capacity(tlen + 32u64)
+    let i: u64 = 0u64
+    let find_starts_word = is_word_byte(find.byte(0u64))
+    let find_ends_word = is_word_byte(find.byte(nlen - 1u64))
+
+    while i < tlen {
+        let matched = false
+        if i + nlen <= tlen && matches_ci_at(text, i, find) {
+            let left_ok = if !find_starts_word || i == 0u64 {
+                true
+            } else {
+                !is_word_byte(text.byte(i - 1u64))
+            }
+            let right_ok = if !find_ends_word || i + nlen == tlen {
+                true
+            } else {
+                !is_word_byte(text.byte(i + nlen))
+            }
+            if left_ok && right_ok {
+                out.push_str(repl)
+                i = i + nlen
+                matched = true
+            }
+        }
+        if !matched {
+            out.push_byte(text.byte(i))
+            i = i + 1u64
+        }
+    }
+    try { out.to_str()? } catch { _ => text.clone() }
+}
+
+/// Applies all configured `word_overrides` (longest phrase first so multi-word rules win),
+/// and normalizes surrounding whitespace.
+pub fn apply_word_overrides(input: str, overrides: Vec<(str, str)>) -> str {
+    let s = input.trim()
+    if s.is_empty() || overrides.is_empty() { return s }
+
+    // Copy and sort descending by source phrase length so longer multi-word phrases win over shorter prefixes
+    let rules: Vec<(str, str)> = []
+    for i in 0u64..overrides.len() {
+        let k = overrides[i].0.trim()
+        if !k.is_empty() {
+            rules.push((k, overrides[i].1.clone()))
+        }
+    }
+    // Simple insertion sort (typically <200 rules)
+    for i in 1u64..rules.len() {
+        let j = i
+        while j > 0u64 && rules[j].0.len() > rules[j - 1u64].0.len() {
+            let a = (rules[j - 1u64].0.clone(), rules[j - 1u64].1.clone())
+            let b = (rules[j].0.clone(), rules[j].1.clone())
+            rules[j - 1u64] = b
+            rules[j] = a
+            j = j - 1u64
+        }
+    }
+
+    for i in 0u64..rules.len() {
+        s = replace_word_ci(s, rules[i].0, rules[i].1)
+    }
+    s.trim()
+}
+
+priv fn normalize_marker(raw: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(raw.len())
+    let prev_space = true
+    for i in 0u64..raw.len() {
+        let lb = to_ascii_lower(raw.byte(i))
+        if (lb >= 97u8 && lb <= 122u8) || (lb >= 48u8 && lb <= 57u8) {
+            buf.push_byte(lb)
+            prev_space = false
+        } else if !prev_space {
+            buf.push_byte(32u8)
+            prev_space = true
+        }
+    }
+    try { buf.to_str()?.trim() } catch { _ => "" }
+}
+
+/// Returns true if the transcript matches known ASR silence-hallucination boilerplate
+/// or any user-configured `hallucination_markers`.
+pub fn is_hallucination_text(input: str, extra_markers: Vec<str>) -> bool {
+    let raw = input.trim()
+    if raw.is_empty() { return true }
+    let norm = normalize_marker(raw)
+    if norm.is_empty() { return true }
+    if norm == "blank audio"
+        || norm == "no speech"
+        || norm == "silence"
+        || norm == "inaudible"
+        || norm == "thanks for watching"
+        || norm == "thank you for watching"
+    {
+        return true
+    }
+    for i in 0u64..extra_markers.len() {
+        let m = normalize_marker(extra_markers[i])
+        if !m.is_empty() && norm == m {
+            return true
+        }
+    }
+    false
+}
+
+test "apply_word_overrides matches case-insensitively with word boundaries and longest-first" {
+    let rules: Vec<(str, str)> = [
+        ("foobaz", "FooBaz"),
+        ("quick brown", "Quick Brown"),
+        ("quick brown fox", "Quick Brown Fox"),
+        ("acme-bot", "AcmeBot"),
+    ]
+    let got = apply_word_overrides("Testing FOOBAZ, a quick brown fox, quick brown dog, and acme-bot!", rules)
+    assert got == "Testing FooBaz, a Quick Brown Fox, Quick Brown dog, and AcmeBot!"
+    // Ensure word boundary prevents partial-word corruption
+    let boundary = apply_word_overrides("foobazer prefoobaz", rules)
+    assert boundary == "foobazer prefoobaz"
+    let custom: Vec<str> = ["custom marker"]
+    assert is_hallucination_text("[BLANK_AUDIO]", custom)
+    assert is_hallucination_text("Thanks for watching!", custom)
+    assert is_hallucination_text("Custom Marker.", custom)
+    assert !is_hallucination_text("Thank you", custom)
+}

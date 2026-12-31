@@ -1,0 +1,162 @@
+namespace blood_whisperer
+
+/// Serializable subset of config.json (native Blood Whisperer config, drop-in compatible with hyprwhspr).
+@derive(std.Json)
+priv struct RawConfig {
+    transcription_backend: str = "cohere-transcribe",
+    model: str = "",
+    cohere_transcribe_model: str = "2.0-nano",
+    cohere_transcribe_mode: str = "clean",
+    quant: str = "int8",
+    language: str = "en",
+    mic_osd_style: str = "pill",
+    start_sound_path: str = "",
+    stop_sound_path: str = "",
+    error_sound_path: str = "",
+    inject_method: str = "auto",
+    restore_clipboard: bool = true,
+    mute_equibop: bool = false,
+    log_transcripts: bool = false,
+    min_audio_ms: u64 = 350u64,
+    silence_rms_threshold: f64 = 0.006,
+    min_speech_ms: u64 = 80u64,
+    model_cache_dir: str = "",
+    backend_lib_path: str = "",
+}
+
+pub struct Config {
+    pub source_path: str = "",
+    pub transcription_backend: str = "cohere-transcribe",
+    pub model: str = "",
+    pub cohere_transcribe_model: str = "2.0-nano",
+    pub cohere_transcribe_mode: str = "clean",
+    pub quant: str = "int8",
+    pub language: str = "en",
+    pub mic_osd_style: str = "pill",
+    pub start_sound_path: str = "",
+    pub stop_sound_path: str = "",
+    pub error_sound_path: str = "",
+    pub inject_method: str = "auto",
+    pub restore_clipboard: bool = true,
+    pub mute_equibop: bool = false,
+    pub log_transcripts: bool = false,
+    pub min_audio_ms: u64 = 350u64,
+    pub silence_rms_threshold: f64 = 0.006,
+    pub min_speech_ms: u64 = 80u64,
+    pub model_cache_dir: str = "",
+    pub backend_lib_path: str = "",
+    pub word_overrides: Vec<(str, str)> = [],
+    pub hallucination_markers: Vec<str> = [],
+}
+
+pub fn Config.effective_model(cfg: Config) -> str {
+    let is_cohere = cfg.transcription_backend.is_empty()
+        || cfg.transcription_backend == "cohere-transcribe"
+        || cfg.transcription_backend == "cohere"
+        || cfg.transcription_backend == "cohere-asr"
+    if is_cohere {
+        // Only let generic `model` override `cohere_transcribe_model` if it looks like a Cohere spec or path
+        // (avoids a legacy hyprwhspr Whisper `model` like "base.en" shadowing `cohere_transcribe_model`)
+        if !cfg.model.is_empty() && (cfg.model.starts_with("/") || cfg.model.starts_with("./") || cfg.model.starts_with("../") || cfg.model.contains("cohere") || cfg.model == "2.0-nano" || cfg.model == "2.0") {
+            return cfg.model.clone()
+        }
+        return cfg.cohere_transcribe_model.clone()
+    }
+    cfg.model.clone()
+}
+
+pub fn default_config_path(home: str) -> str {
+    "$home/.config/blood-whisperer/config.json"
+}
+
+pub fn default_config_template() -> str {
+    "{\n  \"transcription_backend\": \"cohere-transcribe\",\n  \"cohere_transcribe_model\": \"2.0-nano\",\n  \"cohere_transcribe_mode\": \"clean\",\n  \"quant\": \"int8\",\n  \"language\": \"en\",\n  \"mic_osd_style\": \"pill\",\n  \"inject_method\": \"auto\",\n  \"restore_clipboard\": true,\n  \"mute_equibop\": false,\n  \"log_transcripts\": false,\n  \"min_audio_ms\": 350,\n  \"silence_rms_threshold\": 0.006,\n  \"min_speech_ms\": 80,\n  \"start_sound_path\": \"\",\n  \"stop_sound_path\": \"\",\n  \"error_sound_path\": \"\",\n  \"word_overrides\": {},\n  \"hallucination_markers\": [\n    \"blank audio\",\n    \"no speech\",\n    \"silence\",\n    \"inaudible\",\n    \"thanks for watching\",\n    \"thank you for watching\"\n  ]\n}\n"
+}
+
+pub fn runtime_dir_for(xdg_runtime: str) -> str {
+    if !xdg_runtime.is_empty() {
+        return "$xdg_runtime/blood-whisperer"
+    }
+    "/tmp/blood-whisperer"
+}
+
+pub fn socket_path_for(xdg_runtime: str) -> str {
+    "${runtime_dir_for(xdg_runtime)}/ctl.sock"
+}
+
+pub fn recording_status_path_for(xdg_runtime: str) -> str {
+    "${runtime_dir_for(xdg_runtime)}/recording_status"
+}
+
+pub fn load_config(home: str) -> Config needs { std.sys.Fs, std.sys.Stdio } {
+    let candidates: Vec<str> = [
+        "$home/.config/blood-whisperer/config.json",
+        "$home/.config/hyprwhspr/config.json",
+    ]
+    for i in 0u64..candidates.len() {
+        let p = candidates[i]
+        let exists = try { std.sys.Fs.exists(p)? } catch { _ => false }
+        if !exists { continue }
+        let text = try { std.sys.Fs.read_text(p)? } catch { _ => continue }
+        let parsed = try { std.json.decode<RawConfig>(text)? } catch {
+            _ => {
+                std.sys.Stdio.eprintln("[blood-whisperer] warning: failed to parse JSON in $p; using defaults for scalar fields")
+                RawConfig {}
+            }
+        }
+        return build_config(parsed, text, p)
+    }
+    Config {}
+}
+
+priv fn build_config(raw: RawConfig, text: str, source_path: str) -> Config {
+    let overrides: Vec<(str, str)> = []
+    if json_find_field(text, 0u64, "word_overrides") is .Some(wo_pos) {
+        overrides = json_parse_string_map(text, wo_pos)
+    }
+    let markers: Vec<str> = []
+    if json_find_field(text, 0u64, "hallucination_markers") is .Some(hm_pos) {
+        markers = json_parse_string_array(text, hm_pos)
+    }
+    Config {
+        source_path: source_path.clone(),
+        transcription_backend: raw.transcription_backend.clone(),
+        model: raw.model.clone(),
+        cohere_transcribe_model: raw.cohere_transcribe_model.clone(),
+        cohere_transcribe_mode: raw.cohere_transcribe_mode.clone(),
+        quant: raw.quant.clone(),
+        language: raw.language.clone(),
+        mic_osd_style: raw.mic_osd_style.clone(),
+        start_sound_path: raw.start_sound_path.clone(),
+        stop_sound_path: raw.stop_sound_path.clone(),
+        error_sound_path: raw.error_sound_path.clone(),
+        inject_method: raw.inject_method.clone(),
+        restore_clipboard: raw.restore_clipboard,
+        mute_equibop: raw.mute_equibop,
+        log_transcripts: raw.log_transcripts,
+        min_audio_ms: raw.min_audio_ms,
+        silence_rms_threshold: raw.silence_rms_threshold,
+        min_speech_ms: raw.min_speech_ms,
+        model_cache_dir: raw.model_cache_dir.clone(),
+        backend_lib_path: raw.backend_lib_path.clone(),
+        word_overrides: overrides,
+        hallucination_markers: markers,
+    }
+}
+
+pub fn parse_config_text(text: str, source_path: str) -> Config {
+    let raw = try { std.json.decode<RawConfig>(text)? } catch { _ => RawConfig {} }
+    build_config(raw, text, source_path)
+}
+
+test "parse_config_text reads Blood Whisperer and hyprwhspr-compatible configs" {
+    let sample = "{\"transcription_backend\":\"cohere-transcribe\",\"cohere_transcribe_model\":\"2.0-nano\",\"quant\":\"int8\",\"language\":\"en\",\"mic_osd_style\":\"pill\",\"restore_clipboard\":true,\"word_overrides\":{\"foobaz\":\"FooBaz\"},\"hallucination_markers\":[\"blank audio\",\"silence\"]}"
+    let cfg = parse_config_text(sample, "test-config.json")
+    assert cfg.transcription_backend == "cohere-transcribe"
+    assert cfg.effective_model() == "2.0-nano"
+    assert cfg.quant == "int8"
+    assert cfg.restore_clipboard
+    assert !cfg.log_transcripts
+    assert cfg.word_overrides.len() == 1u64
+    assert cfg.hallucination_markers.len() == 2u64
+}

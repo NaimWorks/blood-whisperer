@@ -1,0 +1,79 @@
+namespace blood_whisperer
+
+/// Native C/Wayland/PipeWire/CUDA-plugin bindings implemented in `native/bw_shim.c` and `native/pill_osd.c`.
+pub extern service Native {
+    // 1. Dynamic CUDA/native ASR plugin (Cohere Transcribe 2.0 Nano & Full)
+    fn cohere_load(@ptr lib_path: [u8], @ptr safetensors_path: [u8], use_int8: i32) -> u64 = "bw_shim_cohere_load";
+    fn cohere_free(handle: u64) = "bw_shim_cohere_free";
+    fn cohere_transcribe(
+        handle: u64,
+        pcm: [f32],
+        prompt: [i32],
+        eos_id: i32,
+        max_new_tokens: i32,
+        mut out_tokens: [i32],
+    ) -> i32 = "bw_shim_cohere_transcribe";
+
+    // 2. Zero-/tmp PipeWire non-blocking 16 kHz mono f32 recorder
+    fn rec_start() -> i32 = "bw_rec_start";
+    fn rec_poll() -> f32 = "bw_rec_poll";
+    fn rec_stop() -> i64 = "bw_rec_stop";
+    fn rec_copy(start: u64, mut dst: [f32]) -> i64 = "bw_rec_copy";
+    fn rec_clear() = "bw_rec_clear";
+
+    // 3. Zero-VRAM Wayland layer-shell SHM pill visualizer
+    fn osd_update(mode: i32, level: f32) = "bw_osd_update";
+    fn osd_update_live(mode: i32) = "bw_osd_update_live";
+    fn osd_hide() = "bw_osd_hide";
+
+    // 4. Unix domain socket IPC (daemon control + optional Equibop push-to-mute)
+    fn unix_listen(@ptr path: [u8]) -> i32 = "bw_unix_listen";
+    fn unix_poll_cmd(srv_fd: i32, mut out: [u8], timeout_ms: i32, mut client_fd: i32) -> i32 = "bw_unix_poll_cmd";
+    fn unix_reply_close(client_fd: i32, data: [u8]) = "bw_unix_reply_close";
+    fn unix_close(fd: i32) = "bw_unix_close";
+    fn unix_request(@ptr path: [u8], msg: [u8], mut reply: [u8], timeout_ms: i32) -> i32 = "bw_unix_request";
+
+    // 5. Utilities, chimes, clipboard, and direct Hyprland IPC
+    fn getpid() -> i32 = "bw_getpid";
+    fn now_ms() -> i64 = "bw_now_ms";
+    fn play_sound(@ptr path: [u8]) = "bw_play_sound";
+    fn play_sound_or_default(@ptr cfg_path: [u8], @ptr default_filename: [u8]) = "bw_play_sound_or_default";
+    fn clipboard_set(data: [u8]) -> i32 = "bw_clipboard_set";
+    fn clipboard_get(mut out: [u8]) -> i32 = "bw_clipboard_get";
+    fn sleep_ms(ms: i32) = "bw_sleep_ms";
+    fn acquire_lock(@ptr path: [u8]) -> i32 = "bw_acquire_lock";
+    fn active_window_is_terminal() -> i32 = "bw_active_window_is_terminal";
+    fn realpath(@ptr path: [u8], mut out: [u8]) -> i32 = "bw_realpath";
+    fn exit(code: i32) = "bw_exit";
+    fn malloc_trim() = "bw_malloc_trim";
+}
+
+/// Converts a Blood string to a NUL-terminated UTF-8 byte buffer for `@ptr [u8]` C calls.
+pub fn c_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+    out.push(0u8)
+    out
+}
+
+/// Sends a UTF-8 command to a Unix socket and returns the UTF-8 reply (or Err if unreachable).
+pub fn unix_request_str(sock_path: str, msg: str, timeout_ms: i32) -> Result<str, str> needs { Native } {
+    let p_buf = c_bytes(sock_path)
+    let m_buf = std.bytes.of_str(msg)
+    let r_buf = Vec.filled<u8>(65536u64, 0u8)
+    let n = Native.unix_request(p_buf.view_of(), m_buf.view_of(), mut r_buf.items.slice_mut(0u64, 65536u64), timeout_ms)
+    if n < 0 {
+        return Result.Err("cannot connect to $sock_path")
+    }
+    if n == 0 {
+        return Result.Ok("")
+    }
+    let slice: Vec<u8> = []
+    for i in 0u64..n.to_u64() {
+        slice.push(r_buf[i])
+    }
+    let text = try { std.text.from_utf8(slice)? } catch { _ => "" }
+    Result.Ok(text)
+}

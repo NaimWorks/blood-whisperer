@@ -1,0 +1,139 @@
+namespace blood_whisperer
+
+/// Supported and planned ASR backends.
+/// Adding a new model family requires only:
+///   1. Adding a variant to `BackendKind` and `LoadedBackend`
+///   2. Creating `src/backend_<name>.blood` implementing `load`, `transcribe`, `unload`
+///   3. Wiring its dispatch arm below — daemon, OSD, audio capture, overrides, and CLI stay untouched.
+@derive(std.Eq)
+pub enum BackendKind {
+    CohereTranscribe,
+    WhisperCpp,
+    Parakeet,
+    OnnxAsr,
+    RemoteApi,
+}
+
+pub struct BackendInfo {
+    pub id: str,
+    pub display_name: str,
+    pub status: str,
+    pub notes: str,
+}
+
+pub struct TranscribeOptions {
+    pub language: str = "en",
+    pub mode: str = "clean",
+}
+
+pub struct TranscribeResult {
+    pub text: str = "",
+    pub chunks: u64 = 0u64,
+    pub inference_ms: u64 = 0u64,
+}
+
+pub fn list_supported_backends() -> Vec<BackendInfo> {
+    [
+        BackendInfo {
+            id: "cohere-transcribe",
+            display_name: "Cohere Transcribe 2.0 (CUDA BF16 / W8A16 INT8)",
+            status: "ready",
+            notes: "Zero-cuBLAS CUDA WMMA engine (libcohere_cuda.so). Supports 2.0-nano & 2.0 full.",
+        },
+        BackendInfo {
+            id: "whisper-cpp",
+            display_name: "whisper.cpp (GGML / CUDA / Vulkan)",
+            status: "planned",
+            notes: "Extension slot: dlopen libwhisper.so via bw_shim plugin ABI.",
+        },
+        BackendInfo {
+            id: "parakeet",
+            display_name: "NVIDIA Parakeet TDT / FastConformer",
+            status: "planned",
+            notes: "Extension slot: shares FastConformer CUDA kernels with TDT decoder.",
+        },
+        BackendInfo {
+            id: "onnx",
+            display_name: "ONNX Runtime ASR",
+            status: "planned",
+            notes: "Extension slot: dlopen libonnxruntime.so for generic CPU/CUDA/ROCm ASR models.",
+        },
+        BackendInfo {
+            id: "remote",
+            display_name: "OpenAI-compatible / REST ASR",
+            status: "planned",
+            notes: "Extension slot: zero-VRAM remote transcription over HTTP.",
+        },
+    ]
+}
+
+pub fn parse_backend_kind(name: str) -> Result<BackendKind, str> {
+    let k = name.trim()
+    if k.is_empty() || k == "cohere-transcribe" || k == "cohere" || k == "cohere-asr" {
+        return Result.Ok(BackendKind.CohereTranscribe)
+    }
+    if k == "whisper-cpp" || k == "whisper" || k == "pywhispercpp" {
+        return Result.Ok(BackendKind.WhisperCpp)
+    }
+    if k == "parakeet" || k == "parakeet-tdt" {
+        return Result.Ok(BackendKind.Parakeet)
+    }
+    if k == "onnx" || k == "onnx-asr" {
+        return Result.Ok(BackendKind.OnnxAsr)
+    }
+    if k == "remote" || k == "rest-api" || k == "openai" {
+        return Result.Ok(BackendKind.RemoteApi)
+    }
+    Result.Err("unknown transcription_backend '$name' (run `blood-whisperer models` to list backends)")
+}
+
+/// Active, loaded ASR backend kept hot in memory by the daemon.
+pub enum LoadedBackend {
+    Cohere(CohereEngine),
+}
+
+pub fn load_backend(cfg: Config, home: str, hf_cache: str, hf_home: str) -> Result<LoadedBackend, str> needs { std.sys.Fs, Native } {
+    let kind = parse_backend_kind(cfg.transcription_backend)?
+    match kind {
+        .CohereTranscribe => {
+            let eng = cohere_load_engine(cfg, home, hf_cache, hf_home)?
+            Result.Ok(LoadedBackend.Cohere(eng))
+        }
+        .WhisperCpp => Result.Err("backend 'whisper-cpp' is not yet implemented (see README.md for plugin ABI)"),
+        .Parakeet => Result.Err("backend 'parakeet' is not yet implemented (see README.md for plugin ABI)"),
+        .OnnxAsr => Result.Err("backend 'onnx' is not yet implemented (see README.md for plugin ABI)"),
+        .RemoteApi => Result.Err("backend 'remote' is not yet implemented (see README.md for plugin ABI)"),
+    }
+}
+
+pub fn LoadedBackend.backend_id(b: LoadedBackend) -> str {
+    match b {
+        .Cohere(_) => "cohere-transcribe",
+    }
+}
+
+pub fn LoadedBackend.model_label(b: LoadedBackend) -> str {
+    match b {
+        .Cohere(eng) => eng.model_name.clone(),
+    }
+}
+
+pub fn LoadedBackend.transcribe(b: LoadedBackend, pcm: [f32], opts: TranscribeOptions) -> Result<TranscribeResult, str> needs { Native } {
+    match b {
+        .Cohere(eng) => eng.transcribe(pcm, opts),
+    }
+}
+
+pub fn LoadedBackend.unload(b: LoadedBackend) needs { Native } {
+    match b {
+        .Cohere(eng) => eng.unload(),
+    }
+}
+
+test "parse_backend_kind maps configured names and aliases" {
+    assert parse_backend_kind("cohere-transcribe") == Result.Ok(BackendKind.CohereTranscribe)
+    assert parse_backend_kind("cohere") == Result.Ok(BackendKind.CohereTranscribe)
+    assert parse_backend_kind("whisper-cpp") == Result.Ok(BackendKind.WhisperCpp)
+    assert parse_backend_kind("parakeet") == Result.Ok(BackendKind.Parakeet)
+    assert parse_backend_kind("invalid-xyz").is_err()
+}

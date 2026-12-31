@@ -1,0 +1,144 @@
+namespace blood_whisperer
+
+pub fn main() {
+    provide { std.sys.Host } {
+        provide { Native } {
+            let args = std.os.args()
+            let home = std.sys.Env.var("HOME").unwrap_or("")
+            let xdg_runtime = std.sys.Env.var("XDG_RUNTIME_DIR").unwrap_or("")
+            let hf_cache = std.sys.Env.var("HF_HUB_CACHE").unwrap_or("")
+            let hf_home = std.sys.Env.var("HF_HOME").unwrap_or("")
+            let cfg = load_config(home)
+
+            if args.is_empty() {
+                print_usage()
+                return
+            }
+
+            let cmd = args[0u64]
+            if cmd == "-h" || cmd == "--help" || cmd == "help" {
+                print_usage()
+                return
+            }
+
+            if cmd == "init" {
+                let force = args.len() >= 2u64 && (args[1u64] == "--force" || args[1u64] == "-f")
+                run_init(home, force)
+                return
+            }
+
+            if cmd == "daemon" {
+                let rc = run_daemon(cfg, home, xdg_runtime, hf_cache, hf_home)
+                if rc != 0 { Native.exit(rc) }
+                return
+            }
+
+            if cmd == "models" {
+                print_models(cfg, home, hf_cache, hf_home)
+                return
+            }
+
+            if cmd == "status" {
+                match send_daemon_command(xdg_runtime, "status", 1500) {
+                    .Ok(resp) => print_out(resp),
+                    .Err(e) => std.sys.Stdio.eprintln("blood-whisperer daemon not running ($e)"),
+                }
+                return
+            }
+
+            if cmd == "quit" || cmd == "stop-daemon" {
+                match send_daemon_command(xdg_runtime, "quit", 2000) {
+                    .Ok(resp) => print_out(resp),
+                    .Err(e) => std.sys.Stdio.eprintln("blood-whisperer daemon not running ($e)"),
+                }
+                return
+            }
+
+            if cmd == "record" {
+                let sub = if args.len() >= 2u64 { args[1u64] } else { "toggle" }
+                if sub != "toggle" && sub != "start" && sub != "stop" {
+                    std.sys.Stdio.eprintln("usage: blood-whisperer record [toggle|start|stop]")
+                    return
+                }
+                match send_daemon_command(xdg_runtime, sub, 60000) {
+                    .Ok(resp) => print_out(resp),
+                    .Err(e) => std.sys.Stdio.eprintln("blood-whisperer daemon not running ($e)"),
+                }
+                return
+            }
+
+            if cmd == "osd-demo" || cmd == "osd-hide" {
+                match send_daemon_command(xdg_runtime, cmd, 2000) {
+                    .Ok(resp) => print_out(resp),
+                    .Err(e) => std.sys.Stdio.eprintln("blood-whisperer daemon not running ($e)"),
+                }
+                return
+            }
+
+            if cmd == "transcribe" {
+                if args.len() < 2u64 {
+                    std.sys.Stdio.eprintln("usage: blood-whisperer transcribe <file.wav>")
+                    return
+                }
+                let wav_arg = args[1u64]
+                let rp_buf = Vec.filled<u8>(4096u64, 0u8)
+                let rp_c = c_bytes(wav_arg)
+                let rp_len = Native.realpath(rp_c.view_of(), mut rp_buf.items.slice_mut(0u64, 4096u64))
+                let wav_path = if rp_len > 0 {
+                    let v: Vec<u8> = Vec.with_capacity<u8>(rp_len.to_u64())
+                    for i in 0u64..rp_len.to_u64() { v.push(rp_buf[i]) }
+                    try { std.text.from_utf8(v)? } catch { _ => wav_arg.clone() }
+                } else {
+                    wav_arg.clone()
+                }
+                match send_daemon_command(xdg_runtime, "transcribe $wav_path", 60000) {
+                    .Ok(resp) => {
+                        if resp.starts_with("error:") {
+                            std.sys.Stdio.eprintln(resp.trim())
+                            Native.exit(1)
+                        }
+                        print_out(resp)
+                        return
+                    }
+                    .Err(_) => ()
+                }
+                let pcm = match load_wav_16k_mono(wav_path) {
+                    .Ok(p) => p,
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("error: $e")
+                        Native.exit(1)
+                        return
+                    }
+                }
+                if pcm.len() < 320u64 {
+                    print_out("\n")
+                    return
+                }
+                let backend = match load_backend(cfg, home, hf_cache, hf_home) {
+                    .Ok(b) => b,
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("error: $e")
+                        Native.exit(1)
+                        return
+                    }
+                }
+                let opts = TranscribeOptions {
+                    language: cfg.language.clone(),
+                    mode: cfg.cohere_transcribe_mode.clone(),
+                }
+                match backend.transcribe(pcm.view_of(), opts) {
+                    .Ok(tr) => {
+                        let out_text = apply_word_overrides(tr.text, cfg.word_overrides)
+                        print_out("$out_text\n")
+                        std.sys.Stdio.eprintln("[blood-whisperer] ${tr.inference_ms}ms (${tr.chunks} chunk(s), ${backend.backend_id()}/${backend.model_label()})")
+                    }
+                    .Err(e) => std.sys.Stdio.eprintln("error: $e"),
+                }
+                backend.unload()
+                return
+            }
+
+            std.sys.Stdio.eprintln("unknown command '$cmd' (run `blood-whisperer --help`)")
+        }
+    }
+}

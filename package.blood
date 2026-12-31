@@ -1,0 +1,49 @@
+Package {
+    name: "blood_whisperer"
+    version: "0.1.0"
+    entry: "blood_whisperer.main"
+    toolchain: "0.0.26"
+    ffi: Ffi {
+        symbols: [
+            "bw_shim_cohere_load",
+            "bw_shim_cohere_free",
+            "bw_shim_cohere_transcribe",
+            "bw_rec_start",
+            "bw_rec_poll",
+            "bw_rec_stop",
+            "bw_rec_copy",
+            "bw_rec_clear",
+            "bw_osd_update",
+            "bw_osd_update_live",
+            "bw_osd_hide",
+            "bw_unix_listen",
+            "bw_unix_poll_cmd",
+            "bw_unix_reply_close",
+            "bw_unix_close",
+            "bw_unix_request",
+            "bw_getpid",
+            "bw_now_ms",
+            "bw_play_sound",
+            "bw_play_sound_or_default",
+            "bw_clipboard_set",
+            "bw_clipboard_get",
+            "bw_sleep_ms",
+            "bw_acquire_lock",
+            "bw_active_window_is_terminal",
+            "bw_realpath",
+            "bw_exit",
+            "bw_malloc_trim",
+        ]
+        linux: Link {
+            c_sources: [
+                "native/bw_shim.c",
+                "native/pill_osd.c",
+                "native/protocols/wlr-layer-shell-protocol.c",
+                "native/protocols/xdg-shell-protocol.c",
+            ]
+            include_dirs: ["native", "native/protocols"]
+            c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra"]
+            libs: ["wayland-client", "dl", "m"]
+        }
+    }
+}

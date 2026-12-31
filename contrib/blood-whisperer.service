@@ -1,0 +1,17 @@
+[Unit]
+Description=Blood Whisperer native Blood + CUDA Wayland dictation daemon
+PartOf=graphical-session.target
+After=graphical-session.target pipewire.service wireplumber.service
+Wants=pipewire.service wireplumber.service
+
+[Service]
+Type=simple
+ExecStartPre=/bin/sh -c 'i=0; while [ "$i" -lt 60 ]; do if [ -n "${WAYLAND_DISPLAY:-}" ]; then case "$WAYLAND_DISPLAY" in /*) s="$WAYLAND_DISPLAY" ;; *) s="${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}" ;; esac; [ -S "$s" ] && exit 0; fi; if [ -n "${XDG_RUNTIME_DIR:-}" ]; then for s in "${XDG_RUNTIME_DIR}"/wayland-*; do [ -S "$s" ] && exit 0; done; fi; sleep 0.25; i=$((i + 1)); done; echo "No Wayland socket found" >&2; exit 1'
+ExecStart=%h/.local/bin/blood-whisperer daemon
+Restart=on-failure
+RestartSec=2
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=graphical-session.target

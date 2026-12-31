@@ -1,0 +1,315 @@
+namespace blood_whisperer
+
+pub struct CohereEngine {
+    pub handle: u64,
+    pub model_name: str,
+    pub model_dir: str,
+    pub vocab_by_id: Vec<str>,
+    pub token_to_id: Map<str, i32>,
+    pub special_ids: Set<i32>,
+    pub eos_id: i32,
+}
+
+priv fn parse_cohere_spec(spec: str) -> Result<(str, str), str> {
+    if spec.is_empty() || spec == "2.0-nano" || spec == "nano" || spec == "cohere-transcribe-2.0-nano" || spec == "CohereLabs/cohere-transcribe-2.0-nano" {
+        return Result.Ok(("models--CohereLabs--cohere-transcribe-2.0-nano", "cohere-transcribe-2.0-nano"))
+    }
+    if spec == "2.0" || spec == "full" || spec == "cohere-transcribe-2.0" || spec == "CohereLabs/cohere-transcribe-2.0" {
+        return Result.Ok(("models--CohereLabs--cohere-transcribe-2.0", "cohere-transcribe-2.0"))
+    }
+    if spec.contains("/") && !spec.starts_with("/") && !spec.starts_with("./") && !spec.starts_with("../") {
+        let parts = spec.split("/")
+        let short = if parts.len() >= 2u64 { parts[parts.len() - 1u64].clone() } else { spec.clone() }
+        let repo = "models--"
+        repo.push(spec.replace("/", "--"))
+        return Result.Ok((repo, short))
+    }
+    Result.Err("unrecognized Cohere model '$spec' (expected '2.0-nano', '2.0', 'Org/Repo', or a local directory path)")
+}
+
+/// Resolves the local directory containing `model.safetensors` and `tokenizer.json`.
+/// Supports direct paths, `--local-dir` downloads, and standard HuggingFace Hub cache snapshots.
+pub fn resolve_cohere_model_dir(model_spec: str, cfg_cache_dir: str, home: str, hf_cache: str, hf_home: str) -> Result<str, str> needs { std.sys.Fs } {
+    // 1. Direct path override (never silently fall back to Nano if an explicit path is invalid!)
+    if !model_spec.is_empty() && (model_spec.starts_with("/") || model_spec.starts_with("./") || model_spec.starts_with("../")) {
+        let sf = "$model_spec/model.safetensors"
+        let ok = try { std.sys.Fs.exists(sf)? } catch { _ => false }
+        if ok { return Result.Ok(model_spec.clone()) }
+        return Result.Err("Cohere model path '$model_spec' does not contain model.safetensors")
+    }
+
+    let (repo_dir, short_dir) = parse_cohere_spec(model_spec)?
+    let roots: Vec<str> = []
+    if !cfg_cache_dir.is_empty() { roots.push(cfg_cache_dir.clone()) }
+    if !home.is_empty() {
+        roots.push("$home/.local/share/blood-whisperer-models")
+        roots.push("$home/.local/share/hyprwhspr-models")
+    }
+    if !hf_cache.is_empty() { roots.push(hf_cache.clone()) }
+    if !hf_home.is_empty() { roots.push("$hf_home/hub") }
+    if !home.is_empty() {
+        roots.push("$home/.cache/huggingface/hub")
+    }
+
+    for i in 0u64..roots.len() {
+        // Direct flat directory (e.g. from `hf download ... --local-dir`)
+        let flat = "${roots[i]}/$short_dir"
+        let has_flat = try { std.sys.Fs.exists("$flat/model.safetensors")? } catch { _ => false }
+        if has_flat { return Result.Ok(flat) }
+
+        // Standard HF cache layout (`models--Org--Repo/refs/main` -> `snapshots/<rev>`)
+        let base = "${roots[i]}/$repo_dir"
+        let ref_path = "$base/refs/main"
+        let has_ref = try { std.sys.Fs.exists(ref_path)? } catch { _ => false }
+        if has_ref {
+            let rev = try { std.sys.Fs.read_text(ref_path)?.trim() } catch { _ => "" }
+            if !rev.is_empty() {
+                let snap = "$base/snapshots/$rev"
+                let has_sf = try { std.sys.Fs.exists("$snap/model.safetensors")? } catch { _ => false }
+                if has_sf { return Result.Ok(snap) }
+            }
+        }
+        let snaps_dir = "$base/snapshots"
+        let entries = try { std.sys.Fs.list(snaps_dir)? } catch { _ => continue }
+        for j in 0u64..entries.len() {
+            let snap = "$snaps_dir/${entries[j].name}"
+            let has_sf = try { std.sys.Fs.exists("$snap/model.safetensors")? } catch { _ => false }
+            if has_sf { return Result.Ok(snap) }
+        }
+    }
+
+    Result.Err("Cohere model '$model_spec' not found locally. Download it with:\n  hf download CohereLabs/$short_dir --local-dir ~/.local/share/blood-whisperer-models/$short_dir")
+}
+
+pub fn cohere_load_engine(cfg: Config, home: str, hf_cache: str, hf_home: str) -> Result<CohereEngine, str> needs { std.sys.Fs, Native } {
+    let q = cfg.quant.trim()
+    let use_int8: i32 = if q.is_empty() || q == "int8" {
+        1
+    } else if q == "bf16" || q == "none" {
+        0
+    } else {
+        return Result.Err("invalid quant '$q' in config (expected 'int8' or 'bf16')")
+    }
+    let model_spec = cfg.effective_model()
+    let spec = if model_spec.is_empty() { "2.0-nano" } else { model_spec }
+    let model_dir = resolve_cohere_model_dir(spec, cfg.model_cache_dir, home, hf_cache, hf_home)?
+
+    let tok_path = "$model_dir/tokenizer.json"
+    let tok_text = try { std.sys.Fs.read_text(tok_path)? } catch {
+        _ => return Result.Err("failed to read tokenizer.json at $tok_path")
+    }
+
+    let .Some(model_pos) = json_find_field(tok_text, 0u64, "model") else {
+        return Result.Err("tokenizer.json missing 'model' object")
+    }
+    let .Some(vocab_pos) = json_find_field(tok_text, model_pos, "vocab") else {
+        return Result.Err("tokenizer.json missing 'model.vocab'")
+    }
+    let pairs = json_parse_int_map(tok_text, vocab_pos)
+    if pairs.is_empty() {
+        return Result.Err("tokenizer.json has empty vocab")
+    }
+
+    let max_id: i32 = 0
+    for i in 0u64..pairs.len() {
+        if pairs[i].1 > max_id { max_id = pairs[i].1 }
+    }
+    let vocab_sz = (max_id + 1).to_u64()
+    let vocab_by_id: Vec<str> = Vec.filled<str>(vocab_sz, "")
+    let token_to_id: Map<str, i32> = Map.new<str, i32>()
+    for i in 0u64..pairs.len() {
+        let piece = pairs[i].0
+        let id = pairs[i].1
+        if id >= 0 {
+            vocab_by_id[id.to_u64()] = piece.clone()
+            token_to_id.insert(piece.clone(), id)
+        }
+    }
+
+    let special_ids: Set<i32> = Set.new<i32>()
+    if json_find_field(tok_text, 0u64, "added_tokens") is .Some(at_pos) {
+        let sp = json_parse_special_token_ids(tok_text, at_pos)
+        for i in 0u64..sp.len() {
+            special_ids.insert(sp[i])
+        }
+    }
+    let eos_id = token_to_id.lookup("<|endoftext|>").unwrap_or(3)
+
+    let sf_path = "$model_dir/model.safetensors"
+    let lib_c = c_bytes(cfg.backend_lib_path)
+    let sf_c = c_bytes(sf_path)
+    let handle = Native.cohere_load(lib_c.view_of(), sf_c.view_of(), use_int8)
+    if handle == 0u64 {
+        return Result.Err("failed to load native Cohere CUDA engine for $sf_path")
+    }
+    Native.malloc_trim()
+
+    let qlabel = if use_int8 != 0 { "int8" } else { "bf16" }
+    Result.Ok(CohereEngine {
+        handle,
+        model_name: "$spec ($qlabel)",
+        model_dir,
+        vocab_by_id,
+        token_to_id,
+        special_ids,
+        eos_id,
+    })
+}
+
+priv fn build_cohere_prompt(eng: CohereEngine, language: str, mode: str) -> Vec<i32> {
+    let sp_prefix = eng.token_to_id.lookup("\u{2581}").unwrap_or(13764)
+    let soc = eng.token_to_id.lookup("<|startofcontext|>").unwrap_or(7)
+    let sot = eng.token_to_id.lookup("<|startoftranscript|>").unwrap_or(4)
+    let pnc = eng.token_to_id.lookup("<|pnc|>").unwrap_or(5)
+    let mode_tok = if mode == "verbatim" {
+        eng.token_to_id.lookup("<|verbatim|>").unwrap_or(221)
+    } else {
+        eng.token_to_id.lookup("<|clean|>").unwrap_or(222)
+    }
+
+    let lang_norm = language.trim()
+    let lang_tok = if lang_norm.is_empty() || lang_norm == "auto" {
+        eng.token_to_id.lookup("<|unklang|>").unwrap_or(21)
+    } else {
+        let key = "<|$lang_norm|>"
+        eng.token_to_id.lookup(key).unwrap_or(eng.token_to_id.lookup("<|unklang|>").unwrap_or(21))
+    }
+
+    let prompt: Vec<i32> = [sp_prefix, soc, sot, pnc, mode_tok, lang_tok]
+    prompt
+}
+
+/// Energy-based long-audio chunking matching Cohere's `feature_extraction_cohere_asr.py`:
+/// clips <= 30s stay intact; longer audio splits at the quietest 100ms window inside [30s, 35s].
+pub fn split_audio_chunks(pcm: [f32]) -> Vec<(u64, u64)> {
+    let n = pcm.len()
+    let out: Vec<(u64, u64)> = []
+    if n == 0u64 { return out }
+    let sr: u64 = 16000u64
+    let soft_max: u64 = 30u64 * sr
+    let max_clip: u64 = 35u64 * sr
+    let overlap: u64 = 5u64 * sr
+    let win: u64 = 1600u64
+
+    if n <= soft_max {
+        out.push((0u64, n))
+        return out
+    }
+
+    let start: u64 = 0u64
+    while start < n {
+        let rem = n - start
+        if rem <= max_clip {
+            out.push((start, n))
+            break
+        }
+        let search_lo = start + max_clip - overlap
+        let search_hi = start + max_clip
+        let best_pos = search_hi
+        let best_energy: f64 = 1.0e30
+        let cur = search_lo
+        while cur + win <= search_hi {
+            let e: f64 = 0.0
+            for k in 0u64..win {
+                let v = pcm[cur + k].to_f64()
+                e = e + v * v
+            }
+            if e < best_energy {
+                best_energy = e
+                best_pos = cur + win / 2u64
+            }
+            cur = cur + 400u64
+        }
+        out.push((start, best_pos))
+        start = best_pos
+    }
+    out
+}
+
+priv fn decode_cohere_tokens(eng: CohereEngine, tokens: [i32], count: u64) -> str {
+    let raw = ""
+    let vlen = eng.vocab_by_id.len()
+    let nospeech_id = eng.token_to_id.lookup("<|nospeech|>").unwrap_or(1)
+    for i in 0u64..count {
+        let id = tokens[i]
+        if id == nospeech_id { return "" }
+        if id < 0 { continue }
+        if eng.special_ids.contains(id) { continue }
+        let uid = id.to_u64()
+        if uid < vlen {
+            raw.push(eng.vocab_by_id[uid])
+        }
+    }
+    raw.replace("\u{2581}", " ").trim()
+}
+
+pub fn CohereEngine.transcribe(eng: CohereEngine, pcm: [f32], opts: TranscribeOptions) -> Result<TranscribeResult, str> needs { Native } {
+    if pcm.is_empty() {
+        return Result.Ok(TranscribeResult { text: "", chunks: 0u64, inference_ms: 0u64 })
+    }
+    let t0 = Native.now_ms()
+    let prompt = build_cohere_prompt(eng, opts.language, opts.mode)
+    let chunks = split_audio_chunks(pcm)
+    let parts: Vec<str> = []
+    let out_buf: Vec<i32> = Vec.filled<i32>(1024u64, 0)
+
+    for ci in 0u64..chunks.len() {
+        let s = chunks[ci].0
+        let e = chunks[ci].1
+        let chunk_pcm: Vec<f32> = Vec.with_capacity<f32>(e - s)
+        for j in s..e {
+            chunk_pcm.push(pcm[j])
+        }
+        let n_tok = Native.cohere_transcribe(
+            eng.handle,
+            chunk_pcm.view_of(),
+            prompt.view_of(),
+            eng.eos_id,
+            512,
+            mut out_buf.items.slice_mut(0u64, 1024u64),
+        )
+        if n_tok < 0 {
+            return Result.Err("Cohere CUDA inference failed on chunk $ci (code=$n_tok)")
+        }
+        let piece = decode_cohere_tokens(eng, out_buf.view_of(), n_tok.to_u64())
+        if !piece.is_empty() {
+            parts.push(piece)
+        }
+    }
+
+    let dt = Native.now_ms() - t0
+    let ms = if dt > 0i64 { dt.to_u64() } else { 0u64 }
+    let text = std.text.join(parts, " ").trim()
+    Result.Ok(TranscribeResult {
+        text,
+        chunks: chunks.len(),
+        inference_ms: ms,
+    })
+}
+
+pub fn CohereEngine.unload(eng: CohereEngine) needs { Native } {
+    if eng.handle != 0u64 {
+        Native.cohere_free(eng.handle)
+    }
+}
+
+test "split_audio_chunks keeps <=30s intact and splits long clips at quiet valley" {
+    let short_clip = Vec.filled<f32>(16000u64 * 10u64, 0.1f32)
+    let c1 = split_audio_chunks(short_clip.view_of())
+    assert c1.len() == 1u64
+    assert c1[0u64].0 == 0u64
+    assert c1[0u64].1 == 160000u64
+
+    // 40s loud audio with a 0.5s silent valley centered at 32.0s
+    let long_clip = Vec.filled<f32>(16000u64 * 40u64, 0.5f32)
+    for i in (16000u64 * 31u64 + 12000u64)..(16000u64 * 32u64 + 4000u64) {
+        long_clip[i] = 0.0f32
+    }
+    let c2 = split_audio_chunks(long_clip.view_of())
+    assert c2.len() == 2u64
+    // Split point should fall inside the quiet valley (~31.75s..32.25s)
+    assert c2[0u64].1 >= 16000u64 * 31u64 + 12000u64
+    assert c2[0u64].1 <= 16000u64 * 32u64 + 4000u64
+    assert c2[1u64].0 == c2[0u64].1
+    assert c2[1u64].1 == 16000u64 * 40u64
+}

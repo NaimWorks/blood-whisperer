@@ -1,0 +1,27 @@
+{
+  "transcription_backend": "cohere-transcribe",
+  "cohere_transcribe_model": "2.0-nano",
+  "cohere_transcribe_mode": "clean",
+  "quant": "int8",
+  "language": "en",
+  "mic_osd_style": "pill",
+  "inject_method": "auto",
+  "restore_clipboard": true,
+  "mute_equibop": false,
+  "log_transcripts": false,
+  "min_audio_ms": 350,
+  "silence_rms_threshold": 0.006,
+  "min_speech_ms": 80,
+  "start_sound_path": "",
+  "stop_sound_path": "",
+  "error_sound_path": "",
+  "word_overrides": {},
+  "hallucination_markers": [
+    "blank audio",
+    "no speech",
+    "silence",
+    "inaudible",
+    "thanks for watching",
+    "thank you for watching"
+  ]
+}
